@@ -42,7 +42,7 @@ from stream_archive.recorder.remux import (
 )
 from stream_archive.recorder.streamlink_source import StreamlinkMixin
 from stream_archive.recorder.telegram_output import TelegramOutputMixin
-from stream_archive.recorder.types import HoldState, KickChatState, Recording
+from stream_archive.recorder.types import HoldState, KickChatState, Recording, TelegramHoldState
 from stream_archive.recorder.youtube_output import YoutubeOutputMixin
 
 if TYPE_CHECKING:
@@ -87,6 +87,7 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
     _youtube_auth_alerted: bool
     _youtube_budget_lock: asyncio.Lock
     _held: dict[str, HoldState]
+    _telegram_held: dict[str, TelegramHoldState]
     _orphan_first_seen: dict[str, float]
     _reserve_lock: asyncio.Lock
     _reserved_channels: dict[str, str]
@@ -130,6 +131,7 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
         # record, so concurrent starts cannot all pass the check.
         self._youtube_budget_lock = asyncio.Lock()
         self._held = {}  # channel -> hold dict (broadcast kept open awaiting reuse)
+        self._telegram_held = {}  # channel -> hold dict (Telegram call kept open awaiting reuse)
         self._orphan_first_seen = {}  # broadcast id -> first sweep that saw it orphaned (monotonic)
         self._ended_clean: dict[str, float] = {}  # channel -> monotonic end time (clean stream over)
         #: Final filepath of a clean end, for the monitor auto-upload hook.
@@ -654,6 +656,22 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
                 logger.warning("[recorder] teardown of held broadcast %s was interrupted; finishing the rest first", ch)
             except Exception:
                 logger.error("[recorder] held broadcast cleanup failed for %s", ch, exc_info=True)
+        for ch, tg_hold in list(self._telegram_held.items()):
+            # The same teardown for held Telegram calls: an open call
+            # shows as live on its channel, so none may survive shutdown.
+            try:
+                end_task = tg_hold.get("end_task")
+                if end_task is not None:
+                    end_task.cancel()
+                self._telegram_held.pop(ch, None)
+                await self._end_telegram_stream(ch, tg_hold.get("telegram_info"))
+            except asyncio.CancelledError as e:
+                cancelled = e
+                logger.warning(
+                    "[recorder] teardown of held Telegram call %s was interrupted; finishing the rest first", ch
+                )
+            except Exception:
+                logger.error("[recorder] held Telegram call cleanup failed for %s", ch, exc_info=True)
         self._reserved_channels.clear()
         # A finalizer can start another one, so drain until the set stays
         # empty. A single snapshot would drop those tasks unawaited. A
@@ -840,7 +858,7 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
             await self._release_broadcast(channel, youtube_info, entry)
         telegram_info = entry.get("telegram_info")
         if telegram_info:
-            await self._end_telegram_stream(channel, telegram_info)
+            held = await self._release_telegram_call(channel, telegram_info, entry)
             # The chat file is final now. A discarded kick file (no
             # messages) simply does not exist, so the exists check is
             # the gate for both platforms.
@@ -848,7 +866,10 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
                 if path and os.path.exists(path):
                     await self._post_chat_log_file(channel, entry, path)
                     break
-            self._schedule_recording_forward(channel, entry, telegram_info)
+            if not held:
+                # A held call is still recording on the server. Its
+                # forward waits for the hold to end the call.
+                self._schedule_recording_forward(channel, entry, telegram_info)
         if not finish_media:
             return
         await self._remux_finished_file(entry)

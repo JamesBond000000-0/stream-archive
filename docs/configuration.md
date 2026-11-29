@@ -72,6 +72,9 @@ Keys marked **hand edit** stay read-only over the Telegram bot, the web panel, a
 | `telegram_live.title_timestamp` | no | `true` | Append the start time (app timezone) to each Telegram live stream title |
 | `telegram_live.post_chat_log` | no | `true` | Post the finished chat log file to the Telegram channel when a restream ends. Needs `record_chat` |
 | `telegram_live.forward_recording` | no | `true` | Forward the server-side recording from Saved Messages to the Telegram channel after the stream ends, and notify the operator with its link. Needs `telegram_live.record` |
+| `telegram_live.resume_hold_seconds` | no | `0` | Hold a Telegram call open this many seconds after an ingest failure, so a restart feeds the same call. `0` turns the whole resume feature off. See [Telegram live](telegram-live.md) |
+| `telegram_live.resume_max_retries` | no | `3` | Feeder respawns per ingest failure stretch before the capture gives up and the hold takes over |
+| `telegram_live.resume_retry_delay_seconds` | no | `5` | Wait this long before each feeder respawn |
 | `channel_telegram_icon_urls` | no | `{}` | Monitored channel -> profile image URL last set as the Telegram channel photo. The app maintains this; a hand edit forces a re-set at the next stream |
 | `telegram_forwarded_recording_keys` | no | `[]` | Fingerprints (`<size>:<duration>`) of Saved Messages recordings already forwarded to a channel. The app maintains this; a stored fingerprint never forwards again |
 | `telegram_recording_claims` | no | `[]` | Stream segments that ended in the last 30 minutes and may still get a recording. The app maintains this; a recording that also matches another channel's recent segment forwards to neither |

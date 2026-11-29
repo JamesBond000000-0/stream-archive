@@ -4,8 +4,8 @@ Recording and KickChatState replace the bare dict[str, Any] entries the
 Recorder used to keep. Recording uses total=False because its entries grow
 key by key during start, so readers must use .get() for keys set later.
 KickChatState uses total=False for its finalize flag, which is set after
-the first write. HoldState is built complete in one place, so every one of
-its keys is required.
+the first write. HoldState and TelegramHoldState are built complete in
+one place, so every one of their keys is required.
 """
 
 from __future__ import annotations
@@ -74,6 +74,14 @@ class Recording(TypedDict, total=False):
     watchdog: asyncio.Task[Any] | None
     failed: bool
     reused: bool
+    #: The Telegram capture sets this when its ingest died, so the
+    #: finish path holds the call for reuse instead of ending it.
+    telegram_ingest_failed: bool
+    #: Seconds fed to the same Telegram call by earlier segments of
+    #: this recording chain. The server recording covers every segment
+    #: of one call, so the recording forward adds these seconds to the
+    #: current segment when it names the expected duration.
+    prior_fed_seconds: float
     #: Monotonic start of the current YouTube broadcast. It moves at each
     #: split, while ``started_at`` stays at the start of the whole capture.
     part_started_at: float
@@ -85,3 +93,14 @@ class HoldState(TypedDict):
     youtube_info: dict[str, Any]
     end_task: asyncio.Task[Any] | None
     keepalive: asyncio.subprocess.Process | None
+
+
+class TelegramHoldState(TypedDict):
+    """A Telegram call kept open after an ingest failure, awaiting reuse."""
+
+    telegram_info: dict[str, Any]
+    end_task: asyncio.Task[Any] | None
+    #: Seconds fed to the call so far, across all of its segments.
+    fed_seconds: float
+    #: Title of the first segment, for the recording forward notice.
+    title: str | None

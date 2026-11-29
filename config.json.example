@@ -74,7 +74,10 @@
         "record": false,
         "title_timestamp": true,
         "post_chat_log": true,
-        "forward_recording": true
+        "forward_recording": true,
+        "resume_hold_seconds": 0,
+        "resume_max_retries": 3,
+        "resume_retry_delay_seconds": 5
     },
     "retention_days": 0,
     "preferred_quality": "best",

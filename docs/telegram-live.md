@@ -67,6 +67,19 @@ Public channels (with a `@username`) have a small per-account cap, so auto-creat
 
 To use a channel that exists already, add its peer id by hand and turn auto-create off if you want a missing entry to fail instead of creating a channel.
 
+## Resume after an ingest failure
+
+An ingest can die mid-stream: the RTMP connection breaks while the source stream goes on. The default behavior ends the Telegram call at once, and the restart starts a new call, so one source stream becomes several calls and several recordings.
+
+`telegram_live.resume_hold_seconds` turns resume on. Set it to the longest break you want to bridge, in seconds. `0` (the default) turns the whole feature off. Resume works in two layers:
+
+1. **In place.** The feeder (the ffmpeg that sends to Telegram) respawns against the same call after `telegram_live.resume_retry_delay_seconds` (default 5). It may respawn `telegram_live.resume_max_retries` times in a row (default 3). A minute of clean feeding resets the count. The chunk that failed is lost, so the live stream has a gap of seconds. The call and its server-side recording go on.
+2. **Held call.** When the capture still dies, the app does not end the call. It holds the call open for `resume_hold_seconds`. The next start for that channel feeds the held call again: no new call, no second recording start, and the end of the stream still produces one recording. A held call that no start takes is ended when its time runs out, and its recording is forwarded then, as usual. A call that was already a reuse and fails again is ended at once: it is dead, and holding it would loop.
+
+A clean source end (the broadcaster stops) always ends the call at once and forwards the recording, with or without resume.
+
+Telegram keeps an unfed RTMP call open and keeps its server-side recording running: in a live test the call was still open after 12 minutes with no input, a new feed on the same address continued it, and the recording held both fed parts (60 s + 60 s made a 118.9 s file). The recording joins what it got and cuts the silent gap out; it does not pad the gap. So a resumed stream stays one archive, a little shorter than the wall-clock stream. No keep-alive feed is needed during a hold, unlike YouTube.
+
 ## Limits
 
 - One live stream per Telegram channel. A second start on the same channel would end the first, so each source needs its own channel.
