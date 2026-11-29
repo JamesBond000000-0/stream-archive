@@ -1,9 +1,13 @@
 """Telegram live output: feed one capture to a Telegram channel.
 
-The flow mirrors the YouTube output with the Telegram parts removed:
-no daily create budget, no hold or reuse, no split chain, and no status
-poll. Telegram ends a live stream when its call ends, and it keeps no
-archive. ``telegram_both`` also writes the disk file in the same read
+The flow mirrors the YouTube output with the YouTube parts removed:
+no daily create budget, no split chain, and no status poll. Telegram
+ends a live stream when its call ends, and it keeps no archive.
+
+One part matches YouTube: a call can resume after an ingest failure.
+The feeder respawns in place first. A capture that still dies leaves
+its call held, and the next start feeds the same call instead of a
+new one. ``telegram_both`` also writes the disk file in the same read
 loop, so the local copy is the archive of that mode.
 """
 
@@ -19,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from stream_archive.config import TELEGRAM_MODES, AppConfig, channel_url
 from stream_archive.recorder.common import sanitize_metadata_text
-from stream_archive.recorder.types import Recording
+from stream_archive.recorder.types import Recording, TelegramHoldState
 
 if TYPE_CHECKING:
     from stream_archive.notifier import Notifier
@@ -27,12 +31,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: Seconds of clean feeding that reset the ingest retry count. A
+#: feeder that dies at once is a dead call; a feeder that ran for a
+#: minute first hit a new, separate failure.
+_RESUME_HEALTHY_S = 60.0
+
 
 class TelegramOutputMixin:
     _config: AppConfig
     _telegram: TelegramLiveStreamer | None
     _notifier: Notifier | None
     _recordings: dict[str, Recording]
+    _telegram_held: dict[str, TelegramHoldState]
     _post_tasks: set[asyncio.Task[Any]]
     # Set by sibling mixins and Recorder (core.py). Exact call shapes so
     # a signature drift fails type checks instead of failing at runtime.
@@ -59,6 +69,86 @@ class TelegramOutputMixin:
             await self._require_telegram(channel).end_stream(telegram_info)
         except Exception as e:
             logger.error("[recorder] [telegram] Error ending live stream for %s: %s", channel, e)
+
+    async def _release_telegram_call(self, channel: str, telegram_info: dict[str, Any], entry: Recording) -> bool:
+        """End the Telegram call now, or hold it open for a restart.
+
+        Returns True when the call stays held. A hold needs the resume
+        feature on and a task that failed on its ingest: a clean source
+        end and a stop both close the call at once. A reused call that
+        fails again is dead, so it ends here instead of looping.
+        """
+        ttl = self._config.telegram_live.resume_hold_seconds
+        if ttl <= 0 or not entry.get("failed") or not entry.get("telegram_ingest_failed") or entry.get("reused"):
+            await self._end_telegram_stream(channel, telegram_info)
+            return False
+        old = self._telegram_held.pop(channel, None)
+        if old is not None:
+            # A replaced hold loses its timer, and nothing else still
+            # knows its call. End it here, or it stays open on Telegram.
+            end_task = old.get("end_task")
+            if end_task is not None:
+                end_task.cancel()
+            await self._end_telegram_stream(channel, old["telegram_info"])
+        started_at = entry.get("started_at")
+        fed_seconds = float(entry.get("prior_fed_seconds") or 0)
+        if isinstance(started_at, int | float):
+            fed_seconds += max(0.0, time.monotonic() - started_at)
+        hold: TelegramHoldState = {
+            "telegram_info": telegram_info,
+            "end_task": None,
+            "fed_seconds": fed_seconds,
+            "title": entry.get("title"),
+        }
+        self._telegram_held[channel] = hold
+        hold["end_task"] = asyncio.create_task(self._telegram_hold_then_end(channel, ttl, hold))
+        logger.info(
+            "[recorder] [telegram] %s call %s held for %.0fs (streamer may return)",
+            channel,
+            telegram_info.get("call_id"),
+            ttl,
+        )
+        return True
+
+    async def _telegram_hold_then_end(self, channel: str, ttl: float, hold: TelegramHoldState) -> None:
+        """End a held call when its time runs out, and forward its recording.
+
+        This task ends its own call. A cancellation only drops the
+        hold: the canceller took the hold over (reuse), or it ends the
+        call itself (close).
+        """
+        try:
+            await asyncio.sleep(ttl)
+        except asyncio.CancelledError:
+            if self._telegram_held.get(channel) is hold:
+                # Nobody took the hold over, so drop it: the next start
+                # must not reuse a call that no task watches any more.
+                self._telegram_held.pop(channel, None)
+            raise
+        if self._telegram_held.get(channel) is not hold:
+            return  # a new stream consumed the hold while we slept
+        self._telegram_held.pop(channel, None)
+        await self._end_telegram_stream(channel, hold["telegram_info"])
+        self._forward_held_recording(channel, hold)
+
+    def _forward_held_recording(self, channel: str, hold: TelegramHoldState) -> None:
+        """Start the recording forward for a held call that just ended.
+
+        The last segment finalized when the hold began, so no entry
+        remains to schedule the forward. The hold carries what the
+        forward needs: the baseline id inside telegram_info, and the
+        seconds fed across all segments as the expected length.
+        """
+        live = self._config.telegram_live
+        if not (live.record and live.forward_recording):
+            return
+        baseline = hold["telegram_info"].get("record_baseline_id")
+        if not isinstance(baseline, int) or self._telegram is None:
+            return
+        entry: Recording = {"title": hold.get("title")}
+        task = asyncio.create_task(self._forward_recording(channel, entry, baseline, hold["fed_seconds"], time.time()))
+        self._post_tasks.add(task)
+        task.add_done_callback(self._post_tasks.discard)
 
     async def _post_chat_log_file(self, channel: str, entry: Recording, chat_path: str) -> None:
         """Post the finished chat log to the Telegram channel. Never raises.
@@ -96,9 +186,13 @@ class TelegramOutputMixin:
             return
         # The segment length and the end time are the only signals
         # that can tie a Saved Messages file to this stream: the
-        # streamer matches the recording against both.
+        # streamer matches the recording against both. A resumed call
+        # adds its earlier segments: the server recording covers the
+        # whole call, so the expected length must too.
         started_at = entry.get("started_at")
         duration_s = time.monotonic() - started_at if isinstance(started_at, int | float) else None
+        if duration_s is not None:
+            duration_s += float(entry.get("prior_fed_seconds") or 0)
         task = asyncio.create_task(self._forward_recording(channel, entry, baseline, duration_s, time.time()))
         self._post_tasks.add(task)
         task.add_done_callback(self._post_tasks.discard)
@@ -145,33 +239,46 @@ class TelegramOutputMixin:
         entry = self._recordings.get(channel)
         if entry is None:
             return
-        try:
-            telegram_info = await self._require_telegram(channel).create_stream(author, title, channel, game)
-        except Exception as e:
-            logger.error("[recorder] [telegram] Failed to start live stream for %s: %s", channel, e)
+        held = self._telegram_held.pop(channel, None)
+        if held is not None:
+            # Feed the held call again: no new call, no second record
+            # toggle, and the first segment's baseline id stays, so the
+            # one server recording still matches at the end.
+            end_task = held.get("end_task")
+            if end_task is not None:
+                end_task.cancel()
+            telegram_info = held["telegram_info"]
+            entry["reused"] = True
+            entry["prior_fed_seconds"] = held["fed_seconds"]
+            logger.info("[recorder] [telegram] %s reusing held call %s", channel, telegram_info.get("call_id"))
+        else:
+            try:
+                telegram_info = await self._require_telegram(channel).create_stream(author, title, channel, game)
+            except Exception as e:
+                logger.error("[recorder] [telegram] Failed to start live stream for %s: %s", channel, e)
+                entry = self._recordings.get(channel)
+                if filepath is not None and entry is not None:
+                    # telegram_both keeps a local copy: fall back to a plain
+                    # disk recording, like the YouTube rate-limit path.
+                    logger.info("[recorder] Telegram start failed - falling back to disk recording for %s", channel)
+                    disk_task = self._track(channel, self._record_disk(channel, filepath, stream))
+                    entry["tasks"].append(disk_task)
+                    if self._notifier and notify:
+                        try:
+                            await self._notifier.notify(
+                                f"\u26a0\ufe0f Telegram live start failed for {channel}: {e}. Recording to disk instead."
+                            )
+                            await self._notifier.notify_live(channel, title, game, channel_url(channel))
+                        except Exception:
+                            logger.error("[recorder] live notification failed for %s", channel, exc_info=True)
+                    return
+                raise
             entry = self._recordings.get(channel)
-            if filepath is not None and entry is not None:
-                # telegram_both keeps a local copy: fall back to a plain
-                # disk recording, like the YouTube rate-limit path.
-                logger.info("[recorder] Telegram start failed - falling back to disk recording for %s", channel)
-                disk_task = self._track(channel, self._record_disk(channel, filepath, stream))
-                entry["tasks"].append(disk_task)
-                if self._notifier and notify:
-                    try:
-                        await self._notifier.notify(
-                            f"\u26a0\ufe0f Telegram live start failed for {channel}: {e}. Recording to disk instead."
-                        )
-                        await self._notifier.notify_live(channel, title, game, channel_url(channel))
-                    except Exception:
-                        logger.error("[recorder] live notification failed for %s", channel, exc_info=True)
+            if entry is None:
+                # The recording vanished while the live stream was created,
+                # so nothing can feed it. End it here.
+                await self._end_telegram_stream(channel, telegram_info)
                 return
-            raise
-        entry = self._recordings.get(channel)
-        if entry is None:
-            # The recording vanished while the live stream was created,
-            # so nothing can feed it. End it here.
-            await self._end_telegram_stream(channel, telegram_info)
-            return
         entry["telegram_info"] = telegram_info
         if self._notifier and telegram_notify:
             try:
@@ -191,9 +298,12 @@ class TelegramOutputMixin:
     ) -> None:
         """Copy the source into the disk file and the Telegram ingest.
 
-        A broken ingest drops the feeder: with a disk file the copy
-        goes on to the end, without one the capture fails. A clean
-        source EOF ends the capture normally.
+        A dead feeder respawns against the same call while the resume
+        retry budget lasts: the chunk that failed is lost, so the live
+        stream has a gap of seconds, but the call and its recording go
+        on. Past the budget a broken ingest drops the feeder: with a
+        disk file the copy goes on to the end, without one the capture
+        fails. A clean source EOF ends the capture normally.
         """
         try:
             fd = await self._open_feed(stream)
@@ -203,11 +313,16 @@ class TelegramOutputMixin:
             raise RuntimeError(msg) from e
 
         loop = asyncio.get_running_loop()
+        live = self._config.telegram_live
+        resume = live.resume_hold_seconds > 0
         file_handle: Any = None
         feeder: Any = None
-        stderr_task: asyncio.Task[Any] | None = None
+        # One stderr drain for each feeder, paired with the feeder it reads.
+        stderr_drains: list[tuple[Any, asyncio.Task[Any]]] = []
         ingest_error: str | None = None
         clean = False
+        failures = 0
+        stretch_start = time.monotonic()
         try:
             if filepath:
                 os.makedirs(os.path.dirname(filepath), exist_ok=True)
@@ -219,8 +334,25 @@ class TelegramOutputMixin:
             if feeder is None:
                 msg = f"[telegram] {channel} ffmpeg could not start"
                 raise RuntimeError(msg)
-            stderr_task = asyncio.create_task(self._read_ffmpeg_stderr(channel, feeder))
+            stderr_drains.append((feeder, asyncio.create_task(self._read_ffmpeg_stderr(channel, feeder))))
             while True:
+                if feeder is None and ingest_error is not None:
+                    # The feeder died on an earlier chunk. Respawn it
+                    # while the retry budget lasts. Without resume, or
+                    # past the budget, a telegram-only capture ends
+                    # here; a disk copy goes on without the feeder.
+                    if not resume or failures > live.resume_max_retries:
+                        if file_handle is None:
+                            break
+                    else:
+                        await asyncio.sleep(live.resume_retry_delay_seconds)
+                        feeder = await self._spawn_telegram_feeder(channel, entry.get("telegram_info"))
+                        if feeder is None:
+                            failures += 1
+                            continue
+                        stderr_drains.append((feeder, asyncio.create_task(self._read_ffmpeg_stderr(channel, feeder))))
+                        stretch_start = time.monotonic()
+                        logger.info("[recorder] [telegram] %s feeder respawned after an ingest failure", channel)
                 try:
                     data = await loop.run_in_executor(None, fd.read, 65536)
                 except Exception as e:
@@ -235,6 +367,8 @@ class TelegramOutputMixin:
                     stdin = getattr(feeder, "stdin", None)
                     if stdin is None:
                         ingest_error = "Telegram ingest closed"
+                        failures += 1
+                        await self._terminate(feeder)
                         feeder = None
                     else:
                         try:
@@ -243,17 +377,24 @@ class TelegramOutputMixin:
                         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
                             ingest_error = f"Telegram ingest failed: {e}"
                             logger.warning("[recorder] [telegram] %s %s", channel, ingest_error)
+                            failures += 1
+                            await self._terminate(feeder)
                             feeder = None
                         except Exception as e:
                             ingest_error = f"Telegram ingest failed: {e}"
                             logger.error("[recorder] [telegram] %s %s", channel, ingest_error)
+                            failures += 1
+                            await self._terminate(feeder)
                             feeder = None
-                if feeder is None and file_handle is None:
+                        else:
+                            if failures and time.monotonic() - stretch_start >= _RESUME_HEALTHY_S:
+                                failures = 0
+                if feeder is None and file_handle is None and ingest_error is None:
                     break
         finally:
-            if stderr_task is not None:
+            for _proc, drain in stderr_drains:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await asyncio.gather(stderr_task, return_exceptions=True)
+                    await asyncio.gather(drain, return_exceptions=True)
             if feeder is not None:
                 await self._terminate(feeder)
             if file_handle is not None:
@@ -263,9 +404,17 @@ class TelegramOutputMixin:
                 await loop.run_in_executor(None, fd.close)
             logger.info("[recorder] [telegram] %s ffmpeg stopped", channel)
 
-        if ingest_error is not None:
+        if ingest_error is not None and feeder is None:
+            # The ingest is still down at the end. A feeder that came
+            # back and fed to a clean end needs no failure notice.
             await self._notify_telegram_failure(channel, title, ingest_error, filepath is not None)
         if not clean:
+            if ingest_error is not None:
+                # The finish path reads this stamp: the capture died on
+                # its ingest, so the call is a hold candidate.
+                entry = self._recordings.get(channel)
+                if entry is not None:
+                    entry["telegram_ingest_failed"] = True
             msg = f"[telegram] {channel} stream interrupted"
             raise RuntimeError(msg)
 

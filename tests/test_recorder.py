@@ -3295,12 +3295,14 @@ def test_failed_split_create_keeps_the_current_broadcast(tmp_path, monkeypatch):
 class FakeTelegramStreamer:
     def __init__(self, create_error=None):
         self.create_error = create_error
+        self.creates = 0
         self.ended = []
         self.chat_logs = []
         self.forwards = []
         self.forward_kwargs = []
 
     async def create_stream(self, author, title, channel, game):
+        self.creates += 1
         if self.create_error:
             raise self.create_error
         return {
@@ -3478,3 +3480,281 @@ def test_telegram_both_create_failure_falls_back_to_disk(tmp_path, monkeypatch):
         await rec.stop("ch")
 
     asyncio.run(scenario())
+
+
+class ScriptedStream:
+    """Feed that returns its chunks in order, then a clean EOF."""
+
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+
+    def open(self):
+        return self
+
+    def read(self, n):
+        return self._chunks.pop(0) if self._chunks else b""
+
+    def close(self):
+        pass
+
+
+class FakeFeederStdin:
+    """Feeder stdin stand-in: records writes, or raises a set error on each one."""
+
+    def __init__(self, error=None):
+        self.error = error
+        self.writes = []
+
+    def write(self, data):
+        if self.error is not None:
+            raise self.error
+        self.writes.append(data)
+
+    async def drain(self):
+        if self.error is not None:
+            raise self.error
+
+
+class FakeFeeder:
+    """ffmpeg feeder stand-in for the Telegram capture tests.
+
+    stderr is None, so the stderr drain returns at once. terminate()
+    sets a return code, like a process that exits on the signal.
+    """
+
+    def __init__(self, error=None):
+        self.stdin = FakeFeederStdin(error)
+        self.stderr = None
+        self.returncode = None
+        self.terminated = False
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = 1
+
+    def kill(self):
+        self.returncode = -9
+
+    async def wait(self):
+        return 1
+
+
+def make_telegram_resume_recorder(tmp_path, monkeypatch, streamer, stream, **live_overrides):
+    """Build a telegram-mode Recorder with resume on and fast timers."""
+    live = {"resume_hold_seconds": 60, "resume_retry_delay_seconds": 0.01}
+    live.update(live_overrides)
+    config = make_config(tmp_path, telegram_live=live)
+    config.output_mode = "telegram"
+    rec = Recorder(config, telegram_streamer=streamer)
+    monkeypatch.setattr(rec, "_load_plugin", lambda: None)
+    monkeypatch.setattr(rec, "_resolve_stream", lambda *a: (stream, "author", "Title", "Game"))
+    return rec
+
+
+def test_telegram_feeder_respawns_after_a_broken_pipe(tmp_path, monkeypatch):
+    """One ingest break respawns the feeder against the same call.
+
+    Regression: the feeder used to drop on the first write error and
+    fail the capture at once, so one broken pipe ended the call. The
+    failed chunk is lost; the next chunk goes to the new feeder.
+    """
+    streamer = FakeTelegramStreamer()
+    rec = make_telegram_resume_recorder(tmp_path, monkeypatch, streamer, ScriptedStream([b"chunk-1", b"chunk-2"]))
+    info = {
+        "peer_id": -100777,
+        "call_id": 42,
+        "access_hash": 99,
+        "rtmp_url": "rtmps://dc1-1.rtmp.t.me/s/KEY",
+        "telegram_url": "https://t.me/c/777",
+    }
+    rec._recordings["ch"] = {"tasks": [], "mode": "telegram", "telegram_info": info, "filepath": None}
+    broken = FakeFeeder(error=BrokenPipeError("pipe closed"))
+    healthy = FakeFeeder()
+    spawns = []
+
+    async def fake_spawn(channel, telegram_info):
+        spawns.append(telegram_info)
+        return broken if len(spawns) == 1 else healthy
+
+    monkeypatch.setattr(rec, "_spawn_telegram_feeder", fake_spawn)
+
+    async def scenario():
+        await rec._capture_and_send("ch", "Title", ScriptedStream([b"chunk-1", b"chunk-2"]), None)
+
+    asyncio.run(scenario())
+    assert len(spawns) == 2
+    assert broken.terminated
+    assert healthy.stdin.writes == [b"chunk-2"]
+
+
+def test_telegram_ingest_failure_holds_the_call_and_the_next_start_reuses_it(tmp_path, monkeypatch):
+    """An ingest failure holds the call; the restart feeds the same call.
+
+    Regression: the finish path used to discard the call on any task
+    failure, so the monitor restart created a second call, and a second
+    server recording, for one source stream.
+    """
+    streamer = FakeTelegramStreamer()
+    rec = make_telegram_resume_recorder(
+        tmp_path, monkeypatch, streamer, ScriptedStream([b"chunk"]), resume_max_retries=0
+    )
+
+    async def broken_spawn(channel, telegram_info):
+        return FakeFeeder(error=BrokenPipeError("pipe closed"))
+
+    monkeypatch.setattr(rec, "_spawn_telegram_feeder", broken_spawn)
+
+    async def scenario():
+        assert await rec.start("ch") is True
+        await wait_until(lambda: not rec.is_recording("ch"))
+        # The call is held, not ended, and no second call exists.
+        assert streamer.ended == []
+        assert streamer.creates == 1
+        assert "ch" in rec._telegram_held
+
+        # The streamer returns: the restart reuses the held call, and
+        # its clean end then closes the call at once.
+        monkeypatch.setattr(rec, "_resolve_stream", lambda *a: (ScriptedStream([b"chunk"]), "author", "Title", "Game"))
+
+        async def healthy_spawn(channel, telegram_info):
+            return FakeFeeder()
+
+        monkeypatch.setattr(rec, "_spawn_telegram_feeder", healthy_spawn)
+        assert await rec.start("ch") is True
+        await wait_until(lambda: not rec.is_recording("ch"))
+        assert streamer.creates == 1  # no new create: the held call was reused
+        assert [i["call_id"] for i in streamer.ended] == [42]
+        assert rec._telegram_held == {}
+        await rec.close()
+
+    asyncio.run(scenario())
+
+
+def test_telegram_reused_call_that_fails_again_is_discarded(tmp_path, monkeypatch):
+    """A reused call that dies on its ingest again ends instead of re-holding.
+
+    The call is dead: holding it again would loop create-free restarts
+    against a call that takes no feed.
+    """
+    streamer = FakeTelegramStreamer()
+    rec = make_telegram_resume_recorder(
+        tmp_path, monkeypatch, streamer, ScriptedStream([b"chunk"]), resume_max_retries=0
+    )
+
+    async def broken_spawn(channel, telegram_info):
+        return FakeFeeder(error=BrokenPipeError("pipe closed"))
+
+    monkeypatch.setattr(rec, "_spawn_telegram_feeder", broken_spawn)
+
+    async def scenario():
+        assert await rec.start("ch") is True
+        await wait_until(lambda: not rec.is_recording("ch"))
+        assert streamer.ended == []
+        assert "ch" in rec._telegram_held
+
+        # The restart reuses the held call, and the ingest dies again.
+        assert await rec.start("ch") is True
+        await wait_until(lambda: not rec.is_recording("ch"))
+        assert streamer.creates == 1
+        assert [i["call_id"] for i in streamer.ended] == [42]
+        assert rec._telegram_held == {}
+        await rec.close()
+
+    asyncio.run(scenario())
+
+
+def test_telegram_clean_end_discards_the_call_at_once(tmp_path):
+    """A clean source end never holds the call, even with resume on.
+
+    The hold exists for ingest failures only: a stream that ended
+    normally closes its call and forwards its recording right away.
+    """
+    config = make_config(tmp_path, telegram_live={"resume_hold_seconds": 60})
+    config.output_mode = "telegram"
+    config.telegram_live.record = True
+    streamer = FakeTelegramStreamer()
+    rec = Recorder(config, telegram_streamer=streamer)
+    info = {"peer_id": -100777, "call_id": 42, "access_hash": 99, "record_baseline_id": 7}
+
+    async def scenario():
+        task = seed_finished_entry(
+            rec, mode="telegram", telegram_info=info, title="Stream Title", started_at=time.monotonic() - 30
+        )
+        await task
+        await wait_until(lambda: streamer.ended == [info])
+        await asyncio.gather(*rec._post_tasks)
+
+    asyncio.run(scenario())
+    assert streamer.ended == [info]
+    assert streamer.forwards == [("ch", 7)]
+
+
+def test_telegram_hold_expiry_ends_the_call(tmp_path):
+    """A held call that no start takes ends when its hold time runs out."""
+    config = make_config(tmp_path, telegram_live={"resume_hold_seconds": 0.05})
+    config.output_mode = "telegram"
+    streamer = FakeTelegramStreamer()
+    rec = Recorder(config, telegram_streamer=streamer)
+    info = {"peer_id": -100777, "call_id": 42, "access_hash": 99}
+
+    async def boom():
+        msg = "stream interrupted"
+        raise RuntimeError(msg)
+
+    async def scenario():
+        task = seed_finished_entry(
+            rec,
+            stream=boom,
+            mode="telegram",
+            telegram_info=info,
+            telegram_ingest_failed=True,
+            started_at=time.monotonic() - 30,
+        )
+        await asyncio.gather(task, return_exceptions=True)
+        await wait_until(lambda: "ch" not in rec._recordings)
+        assert streamer.ended == []  # held, not ended
+        await asyncio.sleep(0.2)  # beyond the 0.05 s hold
+        assert streamer.ended == [info]
+        assert rec._telegram_held == {}
+
+    asyncio.run(scenario())
+
+
+def test_telegram_hold_expiry_forwards_the_recording(tmp_path):
+    """The recording forward waits for the held call to end.
+
+    The failed segment's finalize cannot forward: the server recording
+    is still open. The hold end closes the call and starts the forward
+    with the seconds fed across the segment as the expected length.
+    """
+    config = make_config(tmp_path, telegram_live={"resume_hold_seconds": 0.05})
+    config.output_mode = "telegram"
+    config.telegram_live.record = True
+    streamer = FakeTelegramStreamer()
+    rec = Recorder(config, telegram_streamer=streamer)
+    info = {"peer_id": -100777, "call_id": 42, "access_hash": 99, "record_baseline_id": 7}
+
+    async def boom():
+        msg = "stream interrupted"
+        raise RuntimeError(msg)
+
+    async def scenario():
+        task = seed_finished_entry(
+            rec,
+            stream=boom,
+            mode="telegram",
+            telegram_info=info,
+            telegram_ingest_failed=True,
+            title="Stream Title",
+            started_at=time.monotonic() - 30,
+        )
+        await asyncio.gather(task, return_exceptions=True)
+        await wait_until(lambda: "ch" not in rec._recordings)
+        assert streamer.ended == []  # the call is still open, so no forward yet
+        await asyncio.sleep(0.2)  # beyond the 0.05 s hold
+        await asyncio.gather(*rec._post_tasks)
+
+    asyncio.run(scenario())
+    assert streamer.ended == [info]
+    assert streamer.forwards == [("ch", 7)]
+    assert abs(streamer.forward_kwargs[0]["expected_duration_s"] - 30) < 5

@@ -45,6 +45,9 @@ def test_valid_config_passes_and_sets_defaults():
     assert config.youtube.client_secrets_file == "client_secret.json"
     assert config.youtube.hold_seconds == 0
     assert config.channel_youtube_hold_seconds == {}
+    assert config.telegram_live.resume_hold_seconds == 0
+    assert config.telegram_live.resume_max_retries == 3
+    assert config.telegram_live.resume_retry_delay_seconds == 5
     assert config.retention_days == 0
     assert config.channel_preferred_qualities == {}
     assert config.update_check.enabled is True
@@ -828,6 +831,16 @@ def test_non_finite_hold_seconds_are_rejected():
         build(channel_youtube_hold_seconds={"twitch:channel1": float("nan")})
     with pytest.raises(ValueError, match="finite"):
         build(channel_youtube_hold_seconds={"twitch:channel1": float("inf")})
+
+
+def test_telegram_resume_settings_reject_negative_values():
+    """A negative hold or retry count would read as on with a bad bound."""
+    with pytest.raises(ValueError):
+        build(telegram_live={"resume_hold_seconds": -1})
+    with pytest.raises(ValueError):
+        build(telegram_live={"resume_max_retries": -1})
+    with pytest.raises(ValueError):
+        build(telegram_live={"resume_retry_delay_seconds": -1})
 
 
 def test_save_does_not_follow_a_symlink_at_the_temp_path(tmp_path):

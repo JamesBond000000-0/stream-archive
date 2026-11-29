@@ -477,6 +477,19 @@ class TelegramLiveConfig(BaseModel):
     #: goes to the operator notification. Saved Messages itself has no
     #: shareable link.
     forward_recording: StrictBool = True
+    #: Hold a live call open for this many seconds after an ingest
+    #: failure, so the next start feeds the same call instead of a new
+    #: one. Telegram keeps an unfed call open and keeps its server
+    #: recording running, so no keep-alive feed is needed. 0 turns the
+    #: whole resume feature off: a failed ingest then ends the call at
+    #: once, as before.
+    resume_hold_seconds: NonNegativeFloat = 0
+    #: Feeder respawns per ingest failure stretch before the capture
+    #: gives up and the hold above takes over. A stretch of healthy
+    #: feeding resets the count.
+    resume_max_retries: StrictInt = Field(3, ge=0)
+    #: Wait this long before each feeder respawn.
+    resume_retry_delay_seconds: NonNegativeFloat = 5
 
     @model_validator(mode="after")
     def _require_creds_when_enabled(self) -> TelegramLiveConfig:
