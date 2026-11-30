@@ -44,6 +44,7 @@ def test_valid_config_passes_and_sets_defaults():
     assert config.youtube.privacy_status == "unlisted"
     assert config.youtube.client_secrets_file == "client_secret.json"
     assert config.youtube.hold_seconds == 0
+    assert config.youtube.fallback_to_telegram is False
     assert config.channel_youtube_hold_seconds == {}
     assert config.telegram_live.resume_hold_seconds == 0
     assert config.telegram_live.resume_max_retries == 3

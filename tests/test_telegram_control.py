@@ -468,6 +468,21 @@ def test_deferred_affected_per_channel_override_change(tmp_path):
     assert _deferred_affected_channels(cfg, rec) == ["twitch:channel1"]
 
 
+def test_deferred_affected_youtube_fallback_mode_exempt(tmp_path):
+    # A fallback recording runs telegram under a youtube config because
+    # the system picked the mode, not because a change is pending. The
+    # mode gap alone must not flag the channel: an unrelated change
+    # would otherwise prompt an apply-now restart of a healthy
+    # recording. Without the mark, the same snapshot does flag it.
+    cfg = _load_config(tmp_path)
+    cfg.channel_output_modes = {"twitch:channel1": "youtube"}
+    rec = _recordings(["twitch:channel1"], mode="telegram")
+    rec["twitch:channel1"]["youtube_fallback"] = True
+    assert _deferred_affected_channels(cfg, rec) == []
+    del rec["twitch:channel1"]["youtube_fallback"]
+    assert _deferred_affected_channels(cfg, rec) == ["twitch:channel1"]
+
+
 def test_deferred_affected_repeat_change_after_decline(tmp_path):
     # Config already holds the change because the first prompt was declined.
     # The recording still runs the old mode, so the same change must warn again.

@@ -99,6 +99,7 @@
         "enable_auto_stop": false,
         "orphan_cleanup_hours": 3,
         "hold_seconds": 0,
+        "fallback_to_telegram": false,
         "max_broadcast_hours": 0
     }
 }

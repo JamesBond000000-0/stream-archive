@@ -497,7 +497,7 @@ class Monitor:
         failed recording restarts every sweep, forever.
         """
         reason = self.recorder.youtube_restart_blocked_reason(channel)
-        if reason:
+        if reason and not self.recorder.youtube_fallback_covers(channel):
             return reason
         try:
             # Refresh per start. A tick-level snapshot goes stale when
