@@ -3758,3 +3758,149 @@ def test_telegram_hold_expiry_forwards_the_recording(tmp_path):
     assert streamer.ended == [info]
     assert streamer.forwards == [("ch", 7)]
     assert abs(streamer.forward_kwargs[0]["expected_duration_s"] - 30) < 5
+
+
+def _exhaust_youtube_budget(rec):
+    """Fill the rolling 24h create budget, like a day of heavy restreaming."""
+    rec._youtube_starts = [time.time() - i * 60 for i in range(_YOUTUBE_DAILY_BUDGET)]
+
+
+def test_youtube_budget_block_starts_the_telegram_fallback(tmp_path, monkeypatch):
+    """A budget-blocked youtube start records to Telegram with the fallback on.
+
+    Regression: a blocked start used to record nothing at all until a
+    budget slot freed. The entry carries the fallback mark, so the
+    settings warnings can tell the mode gap from a pending change.
+    """
+    config = make_config(tmp_path, youtube={"fallback_to_telegram": True})
+    config.output_mode = "youtube"
+    streamer = FakeTelegramStreamer()
+    rec = Recorder(config, youtube_streamer=FakeYouTubeStreamer(), telegram_streamer=streamer)
+    monkeypatch.setattr(rec, "_load_plugin", lambda: None)
+    monkeypatch.setattr(rec, "_resolve_stream", lambda *a: (SustainedStream(), "author", "Title", "Game"))
+
+    async def fake_spawn(channel, telegram_info):
+        return FakeFeeder()
+
+    monkeypatch.setattr(rec, "_spawn_telegram_feeder", fake_spawn)
+    _exhaust_youtube_budget(rec)
+
+    async def scenario():
+        assert rec.youtube_restart_blocked_reason("ch") is not None
+        assert rec._effective_mode("ch") == "telegram"
+        assert await rec.reserve_start("ch") is None
+        rec.release_start("ch")
+        assert await rec.start("ch") is True
+        entry = rec._recordings["ch"]
+        assert entry["mode"] == "telegram"
+        assert entry["youtube_fallback"] is True
+        assert rec.recording_settings()["ch"]["youtube_fallback"] is True
+        await wait_until(lambda: streamer.creates == 1)
+        await rec.stop("ch")
+
+    asyncio.run(scenario())
+
+
+def test_youtube_fallback_reservation_counts_the_telegram_cap(tmp_path):
+    """A fallback reservation spends Telegram capacity, not YouTube capacity.
+
+    The caps in reserve_start key on the effective mode, so a fallback
+    start under a full Telegram cap blocks with the Telegram reason.
+    """
+    config = make_config(tmp_path, youtube={"fallback_to_telegram": True})
+    config.output_mode = "youtube"
+    config.max_concurrent_telegram_streams = 1
+    rec = Recorder(config, youtube_streamer=FakeYouTubeStreamer(), telegram_streamer=FakeTelegramStreamer())
+    _exhaust_youtube_budget(rec)
+
+    async def scenario():
+        assert await rec.reserve_start("ch") is None
+        reason = await rec.reserve_start("other")
+        assert reason is not None
+        assert "Telegram re-stream limit reached" in reason
+
+    asyncio.run(scenario())
+
+
+def test_youtube_fallback_off_keeps_the_block(tmp_path):
+    """With the fallback off, a budget block still holds the start back.
+
+    Negative control: the flag defaults off, so the blocked reason and
+    the youtube effective mode stay exactly as before the fallback.
+    """
+    config = make_config(tmp_path)
+    config.output_mode = "youtube"
+    rec = Recorder(config, youtube_streamer=FakeYouTubeStreamer(), telegram_streamer=FakeTelegramStreamer())
+    _exhaust_youtube_budget(rec)
+    assert rec.youtube_fallback_covers("ch") is False
+    assert rec.youtube_restart_blocked_reason("ch") is not None
+    assert rec._effective_mode("ch") == "youtube"
+
+
+def test_youtube_fallback_needs_a_telegram_streamer(tmp_path):
+    """No Telegram streamer, no fallback: the block stands as today."""
+    config = make_config(tmp_path, youtube={"fallback_to_telegram": True})
+    config.output_mode = "youtube"
+    rec = Recorder(config, youtube_streamer=FakeYouTubeStreamer())
+    _exhaust_youtube_budget(rec)
+    assert rec.youtube_fallback_covers("ch") is False
+    assert rec.youtube_restart_blocked_reason("ch") is not None
+    assert rec._effective_mode("ch") == "youtube"
+
+
+def test_youtube_fallback_skips_both_mode(tmp_path):
+    """A both channel never falls back: it already keeps a disk copy."""
+    config = make_config(tmp_path, youtube={"fallback_to_telegram": True})
+    config.output_mode = "both"
+    rec = Recorder(config, youtube_streamer=FakeYouTubeStreamer(), telegram_streamer=FakeTelegramStreamer())
+    _exhaust_youtube_budget(rec)
+    assert rec.youtube_fallback_covers("ch") is False
+    assert rec.youtube_restart_blocked_reason("ch") is not None
+    assert rec._effective_mode("ch") == "both"
+
+
+def test_youtube_backoff_also_engages_the_fallback(tmp_path, monkeypatch):
+    """The quick-end backoff is a block too: the fallback covers it.
+
+    The budget is not the only block. A channel in backoff after short
+    recordings falls back the same way.
+    """
+    config = make_config(tmp_path, youtube={"fallback_to_telegram": True})
+    config.output_mode = "youtube"
+    rec = Recorder(config, youtube_streamer=FakeYouTubeStreamer(), telegram_streamer=FakeTelegramStreamer())
+    monkeypatch.setattr(rec, "_load_plugin", lambda: None)
+
+    async def scenario():
+        task = seed_finished_entry(
+            rec,
+            youtube_info={"broadcast_id": "b1"},
+            mode="youtube",
+            started_at=time.monotonic() - 10,
+        )
+        await task
+        await wait_until(lambda: rec.youtube_restart_blocked_reason("ch") is not None)
+        assert "restarting in" in rec.youtube_restart_blocked_reason("ch")
+        assert rec._effective_mode("ch") == "telegram"
+
+    asyncio.run(scenario())
+
+
+def test_youtube_free_budget_starts_youtube_with_the_fallback_on(tmp_path, monkeypatch):
+    """No block, no fallback: the channel starts on YouTube as usual."""
+    config = make_config(tmp_path, youtube={"fallback_to_telegram": True})
+    config.output_mode = "youtube"
+    streamer = FakeTelegramStreamer()
+    rec = Recorder(config, youtube_streamer=FakeYouTubeStreamer(), telegram_streamer=streamer)
+    monkeypatch.setattr(rec, "_load_plugin", lambda: None)
+    monkeypatch.setattr(rec, "_resolve_stream", lambda *a: (SustainedStream(), "author", "Title", "Game"))
+
+    async def scenario():
+        assert rec.youtube_restart_blocked_reason("ch") is None
+        assert await rec.start("ch") is True
+        entry = rec._recordings["ch"]
+        assert entry["mode"] == "youtube"
+        assert not entry.get("youtube_fallback")
+        assert streamer.creates == 0
+        await rec.stop("ch")
+
+    asyncio.run(scenario())

@@ -20,6 +20,24 @@ Under Docker, the localhost redirect cannot reach the container. Always paste th
 
 The token refreshes automatically while it is refreshable. If the token expires beyond refresh, run the command again.
 
+## When YouTube blocks new broadcasts
+
+YouTube limits how many broadcasts an account creates. The app guards that limit with a rolling 24-hour create budget and a backoff after very short recordings. While a block runs, a channel in `youtube` mode cannot start on YouTube at all.
+
+Set `youtube.fallback_to_telegram` to `true`, and a blocked start goes to the channel's Telegram channel instead:
+
+```json
+"youtube": {
+    "fallback_to_telegram": true
+}
+```
+
+The setting applies at once, with no restart. Telegram live must be on, and the channel needs a Telegram destination, like any Telegram restream. Only channels in `youtube` mode fall back. A `both` channel never does: it already keeps a disk copy.
+
+The fallback recording is a normal Telegram restream. It runs in the channel's Telegram channel, with the server-side recording and the recording forward, like any other Telegram restream. It runs to the end of the stream. Nothing moves it back mid-stream when YouTube frees up. The next start checks YouTube again and uses it when the block is gone.
+
+One limit stays: the block must exist before the fallback can see it. The first start that hits a fresh YouTube limit still tries YouTube. That attempt records to disk instead of restreaming, as today. Once a block stands — a full budget, or the backoff after a short recording — the next starts go to Telegram until YouTube frees up.
+
 ## Long restreams
 
 YouTube sets no limit on how long a stream runs, but it archives only a stream of 12 hours or less. A longer stream may not be captured at all. For a restream that can run for a day or more, set a split length:

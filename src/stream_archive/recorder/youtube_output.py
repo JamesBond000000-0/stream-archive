@@ -23,6 +23,7 @@ from stream_archive.recorder.types import HoldState, Recording
 
 if TYPE_CHECKING:
     from stream_archive.notifier import Notifier
+    from stream_archive.telegram_streamer import TelegramLiveStreamer
     from stream_archive.youtube_streamer import YouTubeStreamer
 
 logger = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ def youtube_output_hint(returncode: int | None, pipe_clean: bool, stderr_lines: 
 class YoutubeOutputMixin:
     _config: AppConfig
     _youtube: YouTubeStreamer | None
+    _telegram: TelegramLiveStreamer | None
     _notifier: Notifier | None
     _recordings: dict[str, Recording]
     _held: dict[str, HoldState]
@@ -168,6 +170,22 @@ class YoutubeOutputMixin:
         if backoff > now:
             return f"restarting in {backoff - now:.0f}s (short recording, YouTube quota guard)"
         return self._youtube_budget_blocked_reason()
+
+    def youtube_fallback_covers(self, channel: str) -> bool:
+        """True when a YouTube-blocked start of this channel can go to Telegram.
+
+        Only a channel whose configured mode is youtube itself falls
+        back: a both channel already keeps a disk copy. The flag comes
+        from the live config on each call, so a settings change turns
+        the fallback on or off with no restart. This helper says where
+        a blocked start may go, not that it is blocked: callers still
+        check youtube_restart_blocked_reason for the block itself.
+        """
+        if not self._config.youtube.fallback_to_telegram:
+            return False
+        if self._telegram is None:
+            return False
+        return self._config.channel_output_modes.get(channel, self._config.output_mode) == "youtube"
 
     def _youtube_budget_blocked_reason(self) -> str | None:
         """Return why the rolling 24-hour budget blocks a create now, or None."""

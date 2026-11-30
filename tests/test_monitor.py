@@ -123,6 +123,9 @@ class FakeRecorder:
     def youtube_restart_blocked_reason(self, channel):
         return None
 
+    def youtube_fallback_covers(self, channel):
+        return False
+
     async def reserve_start(self, channel):
         mode = self.mode
         # Mirror Recorder.reserve_start: active recordings plus reservations,
@@ -537,6 +540,35 @@ def test_recorder_backoff_blocks_restart():
         await mon.handle_online("twitch:ch", "T", "G", "u1", config)
         assert rec.started == []
         assert any("short recording, YouTube quota guard" in m for m in notifier.messages)
+
+    asyncio.run(scenario())
+
+
+def test_youtube_block_with_fallback_starts_without_alert():
+    """A covered YouTube block does not gate the start, and sends no alert.
+
+    Regression: the gate used to skip every start while YouTube was
+    blocked, so the channel recorded nothing until a slot freed. With
+    the fallback the start proceeds (the recorder runs it to Telegram)
+    and the blocked alert stays silent.
+    """
+
+    class FallbackRecorder(FakeRecorder):
+        def youtube_restart_blocked_reason(self, channel):
+            return "YouTube daily broadcast limit reached (30/30 in the last 24h), next slot in 42 min"
+
+        def youtube_fallback_covers(self, channel):
+            return True
+
+    rec = FallbackRecorder()
+    notifier = FakeNotifier()
+    mon = make_monitor(recorder=rec, notifier=notifier)
+    config = make_config()
+
+    async def scenario():
+        await mon.handle_online("twitch:ch", "T", "G", "u1", config)
+        assert rec.started == ["twitch:ch"]
+        assert notifier.messages == []
 
     asyncio.run(scenario())
 

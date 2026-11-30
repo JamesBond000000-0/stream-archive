@@ -68,6 +68,12 @@ def _deferred_affected_channels(new: AppConfig, recordings: dict[str, dict[str, 
     in-flight capture immediately and never warns). A channel that the
     change removes from monitoring is never listed. The remove path stops
     its recording at once, so no deferred choice exists for it.
+
+    One mode gap is not a deferred effect: a recording that fell back
+    from YouTube to Telegram runs telegram under a youtube config
+    because the system picked that mode, not because a change is
+    pending. The mode check skips those entries; their quality and
+    chat settings still compare as usual.
     """
     affected: set[str] = set()
     for ch, rec in recordings.items():
@@ -78,7 +84,7 @@ def _deferred_affected_channels(new: AppConfig, recordings: dict[str, dict[str, 
             # Mirror Recorder._effective_mode: audio-only always records to disk.
             expected_mode = "disk"
         if (
-            rec.get("output_mode") != expected_mode
+            (rec.get("output_mode") != expected_mode and not rec.get("youtube_fallback"))
             or rec.get("preferred_quality") != effective_quality(new, ch)
             or (not is_kick_channel(ch) and new.record_chat and not rec.get("record_chat"))
             or (is_kick_channel(ch) and new.kick.record_chat and not rec.get("kick_record_chat"))

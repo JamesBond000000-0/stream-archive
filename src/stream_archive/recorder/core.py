@@ -202,10 +202,21 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
         audio-only quality always record to disk. This is also the safety net
         for manual config.json edits and for config changes made while the
         bot was down.
+
+        A youtube channel also lands here as telegram while YouTube
+        blocks new broadcasts and the fallback covers it. Every caller
+        (the monitor gate, reserve_start, the start itself) reads the
+        mode from this one method, so they all agree on the fallback.
         """
         mode = self._config.channel_output_modes.get(channel, self._config.output_mode)
         if mode != "disk" and effective_quality(self._config, channel) == AUDIO_ONLY_QUALITY:
             return "disk"
+        if (
+            mode == "youtube"
+            and self.youtube_fallback_covers(channel)
+            and self.youtube_restart_blocked_reason(channel) is not None
+        ):
+            return "telegram"
         return mode
 
     def _lock_for(self, channel: str) -> asyncio.Lock:
@@ -310,7 +321,15 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
 
         raw_mode = self._config.channel_output_modes.get(channel, self._config.output_mode)
         mode = self._effective_mode(channel)
-        if raw_mode != mode:
+        youtube_fallback = raw_mode == "youtube" and mode == "telegram"
+        if youtube_fallback:
+            logger.warning(
+                "[recorder] [%s] YouTube start is blocked (%s) - recording to Telegram instead "
+                "(youtube.fallback_to_telegram is on)",
+                channel,
+                self.youtube_restart_blocked_reason(channel),
+            )
+        elif raw_mode != mode:
             logger.warning(
                 "[recorder] [%s] audio_only selected but output mode is %s - recording to disk instead",
                 channel,
@@ -389,6 +408,8 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
             entry: Recording = {"tasks": [], "youtube_info": None, "telegram_info": None, "filepath": None}
             entry["started_at"] = time.monotonic()
             entry["mode"] = mode
+            if youtube_fallback:
+                entry["youtube_fallback"] = True
             self._recordings[channel] = entry
             entry["title"] = title
             entry["game"] = game
@@ -952,6 +973,7 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
                 "preferred_quality": e.get("quality"),
                 "record_chat": "chat_recorder" in e,
                 "kick_record_chat": e.get("kick_chat") is not None,
+                "youtube_fallback": e.get("youtube_fallback", False),
             }
         return out
 

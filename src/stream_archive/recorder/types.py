@@ -74,6 +74,11 @@ class Recording(TypedDict, total=False):
     watchdog: asyncio.Task[Any] | None
     failed: bool
     reused: bool
+    #: Set when a youtube-mode start fell back to Telegram because
+    #: YouTube blocked the broadcast create. The settings dispatcher
+    #: reads it to keep that mode gap out of its deferred-change
+    #: warnings: the system picked the mode, not a pending change.
+    youtube_fallback: bool
     #: The Telegram capture sets this when its ingest died, so the
     #: finish path holds the call for reuse instead of ending it.
     telegram_ingest_failed: bool

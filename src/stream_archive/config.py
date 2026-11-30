@@ -279,6 +279,13 @@ class YouTubeConfig(BaseModel):
     #: the sweep off.
     orphan_cleanup_hours: NonNegativeFloat = 3
     hold_seconds: NonNegativeFloat = 0
+    #: Send a channel in youtube mode to its Telegram channel while
+    #: YouTube blocks new broadcasts: the daily create budget is full,
+    #: or the quick-end backoff runs. The recording runs as a normal
+    #: Telegram restream to the end, and the next start tries YouTube
+    #: again. A both channel never falls back: it already keeps a disk
+    #: copy. Needs a Telegram live streamer.
+    fallback_to_telegram: StrictBool = False
     #: Split one long restream into a chain of broadcasts of at most this
     #: many hours each, with a hot handover. 0 keeps one broadcast for the
     #: whole stream. YouTube archives a broadcast of 12 hours or less, and
