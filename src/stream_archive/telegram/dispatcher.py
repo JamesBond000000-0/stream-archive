@@ -113,6 +113,7 @@ class TelegramController(
     _kick_webhook: Any
     _twitch_api: Any
     _kick_api: Any
+    _nico_api: Any
     _mtproto: Any
     _mtproto_tasks: set[asyncio.Task[None]]
     _sending_paths: set[str]
@@ -158,6 +159,7 @@ class TelegramController(
             self._uploads = UploadHub()
         self._twitch_api: Any = None
         self._kick_api: Any = None
+        self._nico_api: Any = None
         if http is not None:
             self._http = http
             self._owns_http = False
@@ -191,14 +193,17 @@ class TelegramController(
         """True when the bot polls Telegram. False means web-panel control."""
         return self._enabled
 
-    def bind_live_check(self, twitch_api: Any, kick_api: Any) -> None:
+    def bind_live_check(self, twitch_api: Any, kick_api: Any, nico_api: Any = None) -> None:
         """Give /add an immediate live check through one monitor sweep.
 
         The scheduler calls this once the API clients exist. Without it
         a new channel waits for the next poll cycle to start recording.
+        The Nico client rides along: /add follows a new Nico channel's
+        broadcaster with it, so push detection can cover the channel.
         """
         self._twitch_api = twitch_api
         self._kick_api = kick_api
+        self._nico_api = nico_api
 
     def rebind_admin(self) -> None:
         """Point every admin gate at the current config.

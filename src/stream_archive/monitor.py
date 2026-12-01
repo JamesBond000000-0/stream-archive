@@ -10,18 +10,21 @@ import httpx
 
 from stream_archive import disk
 from stream_archive.config import (
+    NICO_PREFIX,
     TWITCH_PREFIX,
     AppConfig,
     apply_config_change,
     bare_name,
     category_allowed,
     is_kick_channel,
+    is_nico_channel,
     rename_channel_key,
 )
 from stream_archive.health import clear_degraded, set_degraded
 
 if TYPE_CHECKING:
     from stream_archive.kick_api import KickAPI
+    from stream_archive.nico_api import NicoAPI
     from stream_archive.notifier import Notifier
     from stream_archive.recorder import Recorder
     from stream_archive.twitch_api import TwitchAPI
@@ -66,9 +69,11 @@ class Monitor:
         self._locks: dict[str, asyncio.Lock] = {}
         self._warned_unknown_kick: set[str] = set()
         self._warned_unknown_twitch: set[str] = set()
+        self._warned_unknown_nico: set[str] = set()
         self._rename_deferred: set[str] = set()
         self._id_store_failed = False
         self._kick_api_error_logged = False
+        self._nico_api_error_logged = False
         self._twitch_auth_alerted = False
         self._kick_auth_alerted = False
 
@@ -92,11 +97,13 @@ class Monitor:
                 SUPERVISION_TIMEOUT_S,
             )
 
-    async def check_channels(self, twitch_api: TwitchAPI, kick_api: KickAPI, config: AppConfig) -> None:
+    async def check_channels(
+        self, twitch_api: TwitchAPI, kick_api: KickAPI, config: AppConfig, nico_api: NicoAPI | None = None
+    ) -> None:
         # Policy asymmetry. Unknown Twitch users are skipped with a
         # warning (fail-open). Unknown Kick slugs count as offline
         # (fail-closed). Keep the difference.
-        twitch_channels = [c for c in config.channels if not is_kick_channel(c)]
+        twitch_channels = [c for c in config.channels if not is_kick_channel(c) and not is_nico_channel(c)]
         if not twitch_channels:
             self._clear_twitch_auth()
         else:
@@ -202,6 +209,76 @@ class Monitor:
                         await self._supervise(ch, self._ensure_recording(ch, status.get("title"), game, None, config))
                     elif ch in self._live_channels:
                         await self._supervise(ch, self._ensure_stopped(ch, config))
+        nico_channels = [c for c in config.channels if is_nico_channel(c)]
+        if nico_channels and nico_api is not None and config.nico.enabled:
+            try:
+                statuses = await nico_api.get_channel_statuses([bare_name(c) for c in nico_channels])
+            except Exception as e:
+                # Log one error per failure episode, like the Kick branch.
+                if not self._nico_api_error_logged:
+                    self._nico_api_error_logged = True
+                    logger.error("[monitor] nico get_channel_statuses failed: %s", e)
+                else:
+                    logger.debug("[monitor] nico get_channel_statuses still failing: %s", e)
+            else:
+                self._nico_api_error_logged = False
+                for ch in nico_channels:
+                    bare = bare_name(ch)
+                    status = statuses.get(bare)
+                    if status is None:
+                        # Fail-closed, like Kick. An unreadable page
+                        # counts as offline.
+                        if bare not in self._warned_unknown_nico:
+                            self._warned_unknown_nico.add(bare)
+                            logger.warning("[monitor] nico channel not found: %s", ch)
+                            logger.warning("[monitor] fail-closed policy: unknown nico id counts as offline: %s", ch)
+                        if ch in self._live_channels:
+                            await self._supervise(ch, self._ensure_stopped(ch, config))
+                    elif status.get("is_live"):
+                        # Nico reports no category, so the gate reads
+                        # None: a channel with a category filter never
+                        # starts from a Nico poll.
+                        if not category_allowed(config, ch, None):
+                            logger.info("[monitor] %s live in category %r, not in filter - skipping", ch, None)
+                            if ch in self._live_channels:
+                                await self._supervise(ch, self._ensure_stopped(ch, config))
+                            continue
+                        await self._supervise(ch, self._ensure_recording(ch, status.get("title"), None, None, config))
+                    elif ch in self._live_channels:
+                        await self._supervise(ch, self._ensure_stopped(ch, config))
+
+    async def handle_nico_live_start(self, program_id: str, nico_api: NicoAPI, config: AppConfig) -> None:
+        """Push entry point: a followed broadcaster started a Nico program.
+
+        The push names the program, not the channel. Resolve the
+        program to its broadcaster first. A program that already ended,
+        has no broadcaster, or sits on an unmonitored channel starts
+        nothing.
+        """
+        try:
+            program = await nico_api.get_program(program_id)
+        except Exception:
+            logger.error("[monitor] nico program lookup failed for %s", program_id, exc_info=True)
+            return
+        if program is None or not program.get("is_live"):
+            logger.info("[monitor] nico program %s is not live, ignoring the push", program_id)
+            return
+        bare = program.get("channel")
+        if not bare:
+            logger.info("[monitor] nico program %s has no broadcaster, ignoring the push", program_id)
+            return
+        channel = f"{NICO_PREFIX}{bare}"
+        if channel not in config.channels:
+            logger.info(
+                "[monitor] nico program %s is on unmonitored channel %s, ignoring the push", program_id, channel
+            )
+            return
+        if channel in self._live_channels:
+            return
+        if not category_allowed(config, channel, None):
+            logger.info("[monitor] %s live in category %r, not in filter - skipping", channel, None)
+            return
+        await self._supervise(channel, self._ensure_recording(channel, program.get("title"), None, None, config))
 
     async def _resolve_twitch_identities(
         self, twitch_api: TwitchAPI, config: AppConfig, channels: list[str]
@@ -480,6 +557,8 @@ class Monitor:
         # must not evict the entry that belongs to kick:<name>.
         if is_kick_channel(channel):
             self._warned_unknown_kick.discard(bare_name(channel))
+        if is_nico_channel(channel):
+            self._warned_unknown_nico.discard(bare_name(channel))
 
     def is_live(self, channel: str) -> bool:
         """True when the monitor holds live state for the channel."""

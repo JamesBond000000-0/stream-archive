@@ -62,6 +62,7 @@ Two blocks need extra steps:
 | [Backup and restore](docs/backup-restore.md) | Data directory contents, backup, restore rules |
 | [YouTube restream and upload](docs/youtube-setup.md) | OAuth client, the one-time authorization flow, and VOD uploads |
 | [Kick webhook](docs/kick-webhook.md) | Public URLs, proxy setup, delivery test |
+| [Niconico live](docs/nico-setup.md) | Account session, push detection, channel ids |
 | [Telegram control](docs/telegram-control.md) | Telegram bot menu and command list |
 | [Control API](docs/control-api.md) | HTTP endpoints, accepted values, error answers |
 | [Chat recording](docs/chat-recording.md) | Chat files and TwitchDownloader commands |

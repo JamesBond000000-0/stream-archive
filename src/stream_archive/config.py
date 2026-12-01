@@ -39,10 +39,13 @@ _CHANNEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_]{0,24}$")
 _KICK_CHANNEL_RE = re.compile(
     r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,24}$"
 )  # slug: 1-25 chars, starts alphanumeric, then alphanumeric/_/-
+# A Nico channel is a user id (digits) or a community id (co + digits).
+_NICO_CHANNEL_RE = re.compile(r"^(?:[0-9]+|co[0-9]+)$")
 _PROXY_RE = re.compile(r"^(https?|httpproxy)://")
 
 KICK_PREFIX = "kick:"
 TWITCH_PREFIX = "twitch:"
+NICO_PREFIX = "nico:"
 AUDIO_ONLY_QUALITY = "audio_only"
 
 OutputMode = Literal["disk", "youtube", "both", "telegram", "telegram_both"]
@@ -78,6 +81,10 @@ _CONFIG_LOCK = threading.RLock()
 
 def is_kick_channel(channel: str) -> bool:
     return channel.startswith(KICK_PREFIX)
+
+
+def is_nico_channel(channel: str) -> bool:
+    return channel.startswith(NICO_PREFIX)
 
 
 def telegram_enabled(config: AppConfig) -> bool:
@@ -155,7 +162,7 @@ def format_hours(hours: float) -> str:
 
 def bare_name(channel: str) -> str:
     """Channel identity without the platform prefix, for example kick:xqc -> xqc."""
-    for prefix in (KICK_PREFIX, TWITCH_PREFIX):
+    for prefix in (KICK_PREFIX, TWITCH_PREFIX, NICO_PREFIX):
         if channel.startswith(prefix):
             return channel[len(prefix) :]
     return channel
@@ -171,6 +178,11 @@ def channel_url(channel: str, login: str | None = None) -> str:
     """
     if is_kick_channel(channel):
         return f"https://kick.com/{bare_name(channel)}"
+    if is_nico_channel(channel):
+        bare = bare_name(channel)
+        if bare.startswith("co"):
+            return f"https://live.nicovideo.jp/watch/{bare}"
+        return f"https://live.nicovideo.jp/watch/user/{bare}"
     return f"https://twitch.tv/{login or bare_name(channel)}"
 
 
@@ -234,6 +246,8 @@ def normalize_channel_name(name: str) -> str | None:
             return f"twitch:{path.lower()}" if _CHANNEL_RE.match(path) else None
         if host in ("kick.com", "www.kick.com"):
             return f"kick:{path.lower()}" if _KICK_CHANNEL_RE.match(path) else None
+        if host == "live.nicovideo.jp":
+            return _nico_url_channel(path)
         return None
     lower = name.lower()
     if lower.startswith("kick:"):
@@ -242,7 +256,26 @@ def normalize_channel_name(name: str) -> str | None:
     if lower.startswith("twitch:"):
         bare = name[len(TWITCH_PREFIX) :]
         return f"twitch:{bare.lower()}" if _CHANNEL_RE.match(bare) else None
+    if lower.startswith("nico:"):
+        bare = lower[len(NICO_PREFIX) :]
+        return f"nico:{bare}" if _NICO_CHANNEL_RE.match(bare) else None
     return f"twitch:{name.lower()}" if _CHANNEL_RE.match(name) else None
+
+
+def _nico_url_channel(path: str) -> str | None:
+    """Canonical nico channel of a live.nicovideo.jp watch path, or None.
+
+    Only the channel forms count: ``watch/user/<user id>`` and
+    ``watch/co<community id>``. A ``watch/lv<program id>`` path names
+    one program, not a channel, so it returns None like every other
+    path on the host.
+    """
+    segments = path.split("/")
+    if len(segments) == 3 and segments[0] == "watch" and segments[1] == "user" and segments[2].isdigit():
+        return f"nico:{segments[2]}"
+    if len(segments) == 2 and segments[0] == "watch" and _NICO_CHANNEL_RE.match(segments[1]):
+        return f"nico:{segments[1]}"
+    return None
 
 
 def _normalize_channel_map[V](raw: dict[str, V], setting: str) -> dict[str, V]:
@@ -393,6 +426,36 @@ class KickConfig(BaseModel):
     client_secret: str = ""
     record_chat: StrictBool = True
     webhook: KickWebhookConfig = KickWebhookConfig()
+
+
+class NicoConfig(BaseModel):
+    """Niconico live: push detection and streamlink retrieval.
+
+    One account session drives both paths. The push listener uses it
+    to register for live-start notifications, and the stream resolver
+    passes it to the streamlink nicolive plugin as its login. Keep the
+    values in env vars, like the other secrets.
+
+    A session dies over time. With ``email`` and ``password`` set,
+    the app logs in again when a call reads as an auth failure, and
+    the fresh session replaces the configured one. Without them, a
+    dead session stays dead until you set a fresh ``user_session``.
+    """
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    enabled: StrictBool = False
+    user_session: str = ""
+    email: str = ""
+    password: str = ""
+    #: Push subscription state, stored next to config.json. The file
+    #: holds the push private key, so the app writes it with mode 0600.
+    push_state_file: str = Field("nico_push.json", min_length=1)
+    #: Session state, stored next to config.json. A re-login writes
+    #: the fresh session here, so a restart keeps it and it wins over
+    #: the configured ``user_session``. The file holds a live session,
+    #: so the app writes it with mode 0600.
+    session_state_file: str = Field("nico_session.json", min_length=1)
 
 
 class ApiConfig(BaseModel):
@@ -594,6 +657,7 @@ class AppConfig(BaseModel):
     mtproto: MtprotoConfig = MtprotoConfig()
     telegram_live: TelegramLiveConfig = TelegramLiveConfig()
     kick: KickConfig = KickConfig()
+    nico: NicoConfig = NicoConfig()
     api: ApiConfig = ApiConfig()
     web: WebConfig = WebConfig()
     _workdir: Path = PrivateAttr()
