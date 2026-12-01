@@ -20,6 +20,7 @@ class ChannelsCommands:
     _monitor: Any
     _eventsub: Any
     _kick_webhook: Any
+    _nico_api: Any
 
     def handle_channels(self) -> str:
         """List the monitored channels, or a fallback when none exist.
@@ -95,8 +96,32 @@ class ChannelsCommands:
                 await self._kick_webhook.add_channel(ch)
         elif not is_nico_channel(ch):
             await self._eventsub.add_channel(ch)
+        if is_nico_channel(ch):
+            await self._follow_nico(ch)
         note = await self._check_channel_now(ch)
         return f"{result}\n{note}" if note else result
+
+    async def _follow_nico(self, ch: str) -> None:
+        """Follow the broadcaster of a new Nico channel on Nico.
+
+        Push detection covers followed broadcasters only, so the add
+        follows at once. The follow is best-effort: it needs Nico on
+        with a session, and a failure only leaves a log line, never a
+        failed add. /remove never unfollows: a follow is the
+        account's own state, not the app's subscription.
+        """
+        nico_api = getattr(self, "_nico_api", None)
+        if nico_api is None or not self._config.nico.enabled or not self._config.nico.user_session:
+            return
+        try:
+            followed = await nico_api.follow(bare_name(ch))
+        except Exception:
+            logger.warning("[telegram] Nico follow failed for %s", ch, exc_info=True)
+            return
+        if followed:
+            logger.info("[telegram] Following %s on Nico, so push detection covers it", ch)
+        else:
+            logger.warning("[telegram] Could not follow %s on Nico - push detection may miss it", ch)
 
     async def _check_channel_now(self, channel: str) -> str | None:
         """Run one monitor sweep so a live channel records at once.

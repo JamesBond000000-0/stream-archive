@@ -434,16 +434,28 @@ class NicoConfig(BaseModel):
     One account session drives both paths. The push listener uses it
     to register for live-start notifications, and the stream resolver
     passes it to the streamlink nicolive plugin as its login. Keep the
-    value in an env var, like the other secrets.
+    values in env vars, like the other secrets.
+
+    A session dies over time. With ``email`` and ``password`` set,
+    the app logs in again when a call reads as an auth failure, and
+    the fresh session replaces the configured one. Without them, a
+    dead session stays dead until you set a fresh ``user_session``.
     """
 
     model_config = ConfigDict(validate_assignment=True)
 
     enabled: StrictBool = False
     user_session: str = ""
+    email: str = ""
+    password: str = ""
     #: Push subscription state, stored next to config.json. The file
     #: holds the push private key, so the app writes it with mode 0600.
     push_state_file: str = Field("nico_push.json", min_length=1)
+    #: Session state, stored next to config.json. A re-login writes
+    #: the fresh session here, so a restart keeps it and it wins over
+    #: the configured ``user_session``. The file holds a live session,
+    #: so the app writes it with mode 0600.
+    session_state_file: str = Field("nico_session.json", min_length=1)
 
 
 class ApiConfig(BaseModel):

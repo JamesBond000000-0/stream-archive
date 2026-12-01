@@ -2,7 +2,9 @@ import asyncio
 import html
 import json
 import os
+import stat
 import struct
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -14,7 +16,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from stream_archive.config import bare_name, channel_url, is_nico_channel, normalize_channel_name
 from stream_archive.nico_api import NicoAPI
-from stream_archive.nico_push import decrypt_push, parse_live_start
+from stream_archive.nico_push import NicoPushListener, _PushState, decrypt_push, parse_live_start
+from stream_archive.nico_session import NicoSessionProvider
 
 
 @pytest.mark.parametrize(
@@ -259,3 +262,328 @@ def test_get_program_rejects_a_non_program_id():
 
     api = _nico_api(handler)
     assert asyncio.run(api.get_program("sm47107298")) is None
+
+
+def _nico_api_with_session(handler) -> NicoAPI:
+    return _nico_api(handler, make_config(nico={"user_session": "test-session"}))
+
+
+_FOLLOW_OK = json.dumps({"meta": {"status": 200}, "data": {}})
+_FOLLOW_REFUSED = json.dumps({"meta": {"status": 400}, "data": None})
+
+
+def test_follow_user_posts_the_follow_call():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, text=_FOLLOW_OK)
+
+    api = _nico_api_with_session(handler)
+    assert asyncio.run(api.follow("12345")) is True
+
+    (request,) = requests
+    assert request.method == "POST"
+    assert request.url.host == "user-follow-api.nicovideo.jp"
+    assert request.url.path == "/v1/user/followees/niconico-users/12345.json"
+    assert request.headers["X-Frontend-Id"] == "6"
+    assert request.headers["Cookie"] == "user_session=test-session"
+
+
+def test_follow_user_already_following_counts_as_followed():
+    def handler(request):
+        if request.url.host == "user-follow-api.nicovideo.jp":
+            # A repeat follow reads as an error on the follow call.
+            return httpx.Response(400, text=_FOLLOW_REFUSED)
+        assert request.url.host == "nvapi.nicovideo.jp"
+        return httpx.Response(
+            200,
+            text='{"meta":{"status":200},"data":{"items":[{"id":12345,"nickname":"Some User"}],"cursor":"cursorEnd"}}',
+        )
+
+    api = _nico_api_with_session(handler)
+    assert asyncio.run(api.follow("12345")) is True
+
+
+def test_follow_user_transport_failure_returns_false():
+    def handler(request):
+        msg = "boom"
+        raise httpx.ConnectError(msg, request=request)
+
+    api = _nico_api_with_session(handler)
+    assert asyncio.run(api.follow("12345")) is False
+
+
+def test_follow_community_posts_after_the_auto_accept_check():
+    calls = []
+
+    def handler(request):
+        if request.url.path == "/api/v1/communities.json":
+            calls.append("info")
+            return httpx.Response(200, text='{"meta":{"status":200},"data":[{"community_auto_accept_entry":1}]}')
+        calls.append("follow")
+        assert request.url.path == "/api/v1/communities/6789/follows.json"
+        assert request.headers["X-Requested-By"] == "https://com.nicovideo.jp/motion/co6789"
+        return httpx.Response(200, text=_FOLLOW_OK)
+
+    api = _nico_api_with_session(handler)
+    assert asyncio.run(api.follow("co6789")) is True
+    assert calls == ["info", "follow"]
+
+
+def test_follow_community_gated_community_is_not_followed():
+    def handler(request):
+        if request.url.path == "/api/v1/communities.json":
+            return httpx.Response(200, text='{"meta":{"status":200},"data":[{"community_auto_accept_entry":0}]}')
+        if request.url.path == "/api/v1/my/follows.json":
+            return httpx.Response(200, text='{"meta":{"status":200},"data":[]}')
+        msg = "a gated community takes no follow call"
+        raise AssertionError(msg)
+
+    api = _nico_api_with_session(handler)
+    assert asyncio.run(api.follow("co6789")) is False
+
+
+def test_follow_community_already_following_counts_as_followed():
+    def handler(request):
+        if request.url.path == "/api/v1/communities.json":
+            return httpx.Response(200, text='{"meta":{"status":200},"data":[{"community_auto_accept_entry":1}]}')
+        if request.url.path == "/api/v1/communities/6789/follows.json":
+            return httpx.Response(400, text=_FOLLOW_REFUSED)
+        assert request.url.path == "/api/v1/my/follows.json"
+        return httpx.Response(
+            200, text='{"meta":{"status":200},"data":[{"global_id":"co6789","name":"Some Community"}]}'
+        )
+
+    api = _nico_api_with_session(handler)
+    assert asyncio.run(api.follow("co6789")) is True
+
+
+def test_follow_without_a_session_makes_no_request():
+    def handler(request):
+        msg = "no request expected without a session"
+        raise AssertionError(msg)
+
+    api = _nico_api(handler)
+    assert asyncio.run(api.follow("12345")) is False
+    assert asyncio.run(api.follow("co6789")) is False
+
+
+def _session_config(tmp_path, **nico):
+    """A config bound to tmp_path, with the given nico settings."""
+    config = make_config(nico=nico)
+    config._workdir = tmp_path
+    return config
+
+
+def _mock_client(handler) -> httpx.AsyncClient:
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    _clients.append(client)
+    return client
+
+
+def _no_request(request):
+    msg = "no request expected"
+    raise AssertionError(msg)
+
+
+#: The cookies a done login sets, as the account site serves them.
+_LOGIN_COOKIES = [
+    ("Set-Cookie", "user_session=fresh-session; Domain=.nicovideo.jp; Path=/"),
+    ("Set-Cookie", "user_session_secure=fresh-secure; Domain=.nicovideo.jp; Path=/; Secure"),
+]
+
+
+def _login_ok(request):
+    return httpx.Response(200, headers=_LOGIN_COOKIES, text="<html>logged in</html>")
+
+
+class _FakeNotifier:
+    def __init__(self):
+        self.messages = []
+
+    async def notify(self, message):
+        self.messages.append(message)
+
+
+def test_login_posts_the_plugin_shape_and_stores_the_cookies(tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen["url"] = str(request.url)
+        seen["body"] = parse_qs(request.content.decode())
+        return _login_ok(request)
+
+    config = _session_config(tmp_path, user_session="old-session", email="me@example.com", password="test-password")
+    provider = NicoSessionProvider(config, http=_mock_client(handler))
+
+    assert asyncio.run(provider.refresh()) is True
+
+    # The login mirrors the streamlink nicolive plugin: a form POST to
+    # the account redirector, site=niconico, mail_tel and password.
+    assert seen["url"] == "https://account.nicovideo.jp/login/redirector?site=niconico"
+    assert seen["body"] == {"mail_tel": ["me@example.com"], "password": ["test-password"]}
+    assert provider.session == "fresh-session"
+    assert provider.session_secure == "fresh-secure"
+
+    # The fresh session persists in a private state file, and a new
+    # provider on the same config reads it back: the persisted
+    # session wins over the config value.
+    state_file = tmp_path / "nico_session.json"
+    state = json.loads(state_file.read_text())
+    assert state["user_session"] == "fresh-session"
+    assert state["user_session_secure"] == "fresh-secure"
+    assert state["last_login_attempt"] > 0
+    assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+    assert NicoSessionProvider(config).session == "fresh-session"
+
+
+def test_login_without_a_session_cookie_fails_and_alerts_once(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        # The login form again, with no cookie: the login did not go
+        # through (wrong password, a one-time password, a bot check).
+        return httpx.Response(200, text="<html>login form</html>")
+
+    notifier = _FakeNotifier()
+    config = _session_config(tmp_path, email="me@example.com", password="test-password")
+    provider = NicoSessionProvider(config, http=_mock_client(handler), notifier=notifier)
+
+    assert asyncio.run(provider.refresh()) is False
+    assert asyncio.run(provider.refresh()) is False
+
+    # The cooldown holds the second call back before any request, and
+    # the admin hears about the episode once.
+    assert len(calls) == 1
+    assert len(notifier.messages) == 1
+    assert provider.session == ""
+
+
+def test_login_cooldown_survives_a_restart(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, text="<html>login form</html>")
+
+    config = _session_config(tmp_path, email="me@example.com", password="test-password")
+    first = NicoSessionProvider(config, http=_mock_client(handler))
+    assert asyncio.run(first.refresh()) is False
+
+    # The attempt time persists in the state file, so a new provider
+    # (a restart) keeps the cooldown instead of logging in again.
+    second = NicoSessionProvider(config, http=_mock_client(handler))
+    assert asyncio.run(second.refresh()) is False
+    assert len(calls) == 1
+
+
+def test_refresh_without_credentials_makes_no_request(tmp_path):
+    config = _session_config(tmp_path, user_session="some-session")
+    provider = NicoSessionProvider(config, http=_mock_client(_no_request))
+
+    assert provider.has_credentials is False
+    assert asyncio.run(provider.refresh()) is False
+    # The configured session stays the session: nothing was replaced.
+    assert provider.session == "some-session"
+
+
+def test_plugin_options_pick_the_login_the_plugin_gets(tmp_path):
+    with_session = NicoSessionProvider(
+        _session_config(tmp_path, user_session="cfg-session", email="me@example.com", password="test-password"),
+        http=_mock_client(_no_request),
+    )
+    assert with_session.plugin_options() == {"user-session": "cfg-session"}
+
+    with_credentials = NicoSessionProvider(
+        _session_config(tmp_path, email="me@example.com", password="test-password"),
+        http=_mock_client(_no_request),
+    )
+    assert with_credentials.plugin_options() == {"email": "me@example.com", "password": "test-password"}
+
+    anonymous = NicoSessionProvider(_session_config(tmp_path), http=_mock_client(_no_request))
+    assert anonymous.plugin_options() == {}
+
+
+def test_follow_refreshes_a_dead_session_and_retries_once(tmp_path):
+    follow_cookies = []
+
+    def api_handler(request):
+        follow_cookies.append(request.headers.get("Cookie"))
+        if len(follow_cookies) == 1:
+            # The configured session is dead.
+            return httpx.Response(401, text=json.dumps({"meta": {"status": 401}, "data": None}))
+        return httpx.Response(200, text=_FOLLOW_OK)
+
+    login_calls = []
+
+    def login_handler(request):
+        login_calls.append(request)
+        return _login_ok(request)
+
+    config = _session_config(tmp_path, user_session="dead-session", email="me@example.com", password="test-password")
+    provider = NicoSessionProvider(config, http=_mock_client(login_handler))
+    api = NicoAPI(config, http=_mock_client(api_handler), sessions=provider)
+
+    assert asyncio.run(api.follow("12345")) is True
+
+    # One refused follow, one login, one retried follow that carries
+    # the fresh session.
+    assert follow_cookies == ["user_session=dead-session", "user_session=fresh-session"]
+    assert len(login_calls) == 1
+
+
+def test_follow_auth_failure_without_credentials_stays_failed(tmp_path):
+    posts = []
+
+    def api_handler(request):
+        posts.append(request)
+        return httpx.Response(403, text=json.dumps({"meta": {"status": 403}, "data": None}))
+
+    config = _session_config(tmp_path, user_session="dead-session")
+    provider = NicoSessionProvider(config, http=_mock_client(_no_request))
+    api = NicoAPI(config, http=_mock_client(api_handler), sessions=provider)
+
+    assert asyncio.run(api.follow("12345")) is False
+    # No credentials, so no login and no retry: the one refused call
+    # is the whole story.
+    assert len(posts) == 1
+
+
+async def _no_live_start(program_id):
+    msg = "no live start expected"
+    raise AssertionError(msg)
+
+
+def test_push_registration_refreshes_a_dead_session_and_retries_once(tmp_path, monkeypatch):
+    registrations = []
+
+    def registration_handler(request):
+        registrations.append(request.headers.get("Cookie"))
+        if len(registrations) == 1:
+            return httpx.Response(401, json={"meta": {"status": 401}, "data": None})
+        return httpx.Response(200, json={"meta": {"status": 200}, "data": {}})
+
+    config = _session_config(tmp_path, user_session="dead-session", email="me@example.com", password="test-password")
+    # The provider's login client is built before the patch below, so
+    # the patch cannot hijack it.
+    provider = NicoSessionProvider(config, http=_mock_client(_login_ok))
+    listener = NicoPushListener(config, _no_live_start, sessions=provider)
+    state = _PushState(tmp_path / "nico_push.json")
+    state.endpoint = "https://push.example.com/endpoint"
+
+    # The listener builds its registration client from the class, so
+    # the test swaps the class for one on a mock transport.
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(registration_handler)),
+    )
+
+    asyncio.run(listener._register_with_nico(state))
+
+    assert state.registered is True
+    # The retry carries the session the login set, not the dead one.
+    assert registrations == ["user_session=dead-session", "user_session=fresh-session"]

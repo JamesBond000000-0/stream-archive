@@ -30,6 +30,7 @@ from stream_archive.config import (
     is_kick_channel,
 )
 from stream_archive.kick_chat import parse_time, video_id_for
+from stream_archive.nico_session import NicoSessionProvider
 from stream_archive.recorder.chat_output import ChatOutputMixin
 from stream_archive.recorder.common import _open_stream, sanitize_filename
 from stream_archive.recorder.disk_output import DiskOutputMixin
@@ -75,6 +76,7 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
     _youtube: YouTubeStreamer | None
     _telegram: TelegramLiveStreamer | None
     _notifier: Notifier | None
+    _nico_sessions: NicoSessionProvider
     _recordings: dict[str, Recording]
     _locks: dict[str, asyncio.Lock]
     _session: Streamlink
@@ -99,11 +101,16 @@ class Recorder(StreamlinkMixin, DiskOutputMixin, YoutubeOutputMixin, TelegramOut
         youtube_streamer: YouTubeStreamer | None = None,
         notifier: Notifier | None = None,
         telegram_streamer: TelegramLiveStreamer | None = None,
+        nico_sessions: NicoSessionProvider | None = None,
     ) -> None:
         self._config = config
         self._youtube = youtube_streamer
         self._telegram = telegram_streamer
         self._notifier = notifier
+        #: The shared Nico session provider. The scheduler passes its
+        #: own, so a re-login from the API or push path reaches the
+        #: resolver. Without one, the recorder reads the config alone.
+        self._nico_sessions = nico_sessions if nico_sessions is not None else NicoSessionProvider(config)
         self._recordings = {}
         self._locks = {}
         #: Background finalize follow-ups (the recording forward). The

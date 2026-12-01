@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from stream_archive.config import AppConfig, atomic_write_private_json
+from stream_archive.nico_session import NicoSessionProvider
 
 logger = logging.getLogger(__name__)
 
@@ -176,16 +177,37 @@ class NicoPushListener:
     Other pushes (video uploads and the like) are acked and dropped.
     """
 
-    def __init__(self, config: AppConfig, on_live_start: Callable[[str], Awaitable[None]]) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        on_live_start: Callable[[str], Awaitable[None]],
+        sessions: NicoSessionProvider | None = None,
+    ) -> None:
         self._config = config
         self._on_live_start = on_live_start
+        #: The shared session provider, when the scheduler wired one.
+        #: Its session wins over the config value and can refresh.
+        self._sessions = sessions
         self._task: asyncio.Task[None] | None = None
 
+    def _current_session(self) -> str:
+        if self._sessions is not None:
+            return self._sessions.session
+        return self._config.nico.user_session
+
     def start(self) -> None:
-        """Spawn the run loop. Without a user session it does nothing."""
+        """Spawn the run loop.
+
+        Without a user session it does nothing, unless login
+        credentials are set: the registration then logs in first.
+        """
         if self._task is not None:
             return
-        if not self._config.nico.user_session:
+        if self._sessions is not None:
+            if not self._sessions.session and not self._sessions.has_credentials:
+                logger.info("[nico_push] no user session or login set, the push listener stays off")
+                return
+        elif not self._config.nico.user_session:
             logger.info("[nico_push] no user session set, the push listener stays off")
             return
         self._task = asyncio.create_task(self._run_forever())
@@ -299,7 +321,40 @@ class NicoPushListener:
             logger.error("[nico_push] live start handler failed for %s", program_id, exc_info=True)
 
     async def _register_with_nico(self, state: _PushState) -> None:
-        """POST the push endpoint to Nico. Raise on a non-200 answer."""
+        """POST the push endpoint to Nico. Raise on a non-200 answer.
+
+        An auth answer (HTTP or envelope status 401/403) means the
+        session died. With a session provider wired, one re-login
+        runs and the POST retries once with the fresh session.
+        Without a session at all, the login runs first: it is the
+        only way to get one.
+        """
+        session = self._current_session()
+        refreshed = False
+        if not session and self._sessions is not None:
+            refreshed = await self._sessions.refresh()
+            session = self._current_session()
+        if await self._post_registration(state, session):
+            return
+        # Only an auth answer reaches here: _post_registration raises
+        # on any other failure.
+        if (
+            self._sessions is not None
+            and not refreshed
+            and await self._sessions.refresh()
+            and await self._post_registration(state, self._current_session())
+        ):
+            return
+        msg = "nico endpoint registration failed: the session was refused"
+        raise RuntimeError(msg)
+
+    async def _post_registration(self, state: _PushState, session: str) -> bool:
+        """One registration POST. True when Nico accepted it.
+
+        Returns False only on an auth answer (HTTP 401/403 or
+        envelope status 401/403): the caller may log in and retry.
+        Any other non-200 answer raises, like before.
+        """
         body = {
             "destApp": "nico_account_webpush",
             "endpoint": {
@@ -316,7 +371,7 @@ class NicoPushListener:
                     "Referer": _ACCOUNT_URL,
                     "x-request-with": _ACCOUNT_URL,
                     "x-frontend-id": "8",
-                    "Cookie": f"user_session={self._config.nico.user_session}",
+                    "Cookie": f"user_session={session}",
                 },
             )
         status: Any = None
@@ -328,9 +383,13 @@ class NicoPushListener:
             meta = payload.get("meta")
             if isinstance(meta, dict):
                 status = meta.get("status")
-        if resp.status_code != 200 or status != 200:
-            msg = f"nico endpoint registration failed (http {resp.status_code}, meta status {status})"
-            raise RuntimeError(msg)
-        state.registered = True
-        state.save()
-        logger.info("[nico_push] push endpoint registered with nico")
+        if resp.status_code == 200 and status == 200:
+            state.registered = True
+            state.save()
+            logger.info("[nico_push] push endpoint registered with nico")
+            return True
+        if resp.status_code in (401, 403) or status in (401, 403):
+            logger.warning("[nico_push] nico refused the registration as an auth failure")
+            return False
+        msg = f"nico endpoint registration failed (http {resp.status_code}, meta status {status})"
+        raise RuntimeError(msg)
