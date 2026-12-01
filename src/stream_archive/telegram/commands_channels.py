@@ -5,6 +5,7 @@ from stream_archive.config import (
     AppConfig,
     bare_name,
     is_kick_channel,
+    is_nico_channel,
     normalize_channel_name,
 )
 from stream_archive.telegram.menu_state import is_error
@@ -41,7 +42,10 @@ class ChannelsCommands:
         """
         ch = normalize_channel_name(value)
         if ch is None:
-            reply = f"\u274c Invalid channel name: {value!r} (use twitch:<name> for Twitch or kick:<name> for Kick)"
+            reply = (
+                f"\u274c Invalid channel name: {value!r} "
+                "(use twitch:<name> for Twitch, kick:<name> for Kick, or nico:<user id> for Niconico)"
+            )
             return None, reply
         if monitored and ch not in self._config.channels:
             return None, f"\u274c {ch} is not in the monitored list (add it with /add first)"
@@ -60,7 +64,7 @@ class ChannelsCommands:
         # the id on its first pass.
         twitch_id: str | None = None
         twitch_api = getattr(self, "_twitch_api", None)
-        if not is_kick_channel(ch) and twitch_api is not None:
+        if not is_kick_channel(ch) and not is_nico_channel(ch) and twitch_api is not None:
             try:
                 resolved = await twitch_api.resolve_user_ids([bare_name(ch)])
             except Exception:
@@ -89,7 +93,7 @@ class ChannelsCommands:
         if is_kick_channel(ch):
             if self._kick_webhook:
                 await self._kick_webhook.add_channel(ch)
-        else:
+        elif not is_nico_channel(ch):
             await self._eventsub.add_channel(ch)
         note = await self._check_channel_now(ch)
         return f"{result}\n{note}" if note else result
@@ -179,7 +183,7 @@ class ChannelsCommands:
             if is_kick_channel(ch):
                 if self._kick_webhook:
                     await self._kick_webhook.remove_channel(ch)
-            else:
+            elif not is_nico_channel(ch):
                 await self._eventsub.remove_channel(ch)
         except Exception:
             # The local state is released already; a subscription that stays

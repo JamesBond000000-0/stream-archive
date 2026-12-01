@@ -252,6 +252,19 @@ def test_add_persists_and_updates_live(tmp_path):
     assert "twitch:newch" in config.channels
 
 
+def test_add_nico_channel_skips_platform_bindings(tmp_path):
+    config, ctrl, _, _, eventsub = make_controller(tmp_path)
+    text = asyncio.run(ctrl.handle_add(["nico:12345"]))
+    assert text.startswith("Added")
+    assert "nico:12345" in config.channels
+    assert "nico:12345" in read_file(tmp_path)["channels"]
+    # A nico channel binds neither an EventSub subscription nor a Kick
+    # webhook subscription, and stores no Twitch id.
+    assert eventsub.added == []
+    assert ctrl._kick_webhook.added == []
+    assert "nico:12345" not in config.channel_twitch_ids
+
+
 def test_add_duplicate_rejected(tmp_path):
     config, ctrl, _, _, eventsub = make_controller(tmp_path)
     asyncio.run(ctrl.handle_add(["twitch:newch"]))
@@ -1910,7 +1923,7 @@ def test_add_invalid_kick_channel_rejected(tmp_path):
     before = read_file(tmp_path)
     text = asyncio.run(ctrl.handle_add(["kick:"]))
     assert text.startswith("\u274c")
-    assert "use twitch:<name> for Twitch or kick:<name>" in text
+    assert "use twitch:<name> for Twitch, kick:<name> for Kick, or nico:<user id> for Niconico" in text
     assert read_file(tmp_path) == before
     assert eventsub.added == []
     assert ctrl._kick_webhook.added == []

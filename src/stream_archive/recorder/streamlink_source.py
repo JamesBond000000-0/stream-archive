@@ -15,6 +15,7 @@ from stream_archive.config import (
     channel_url,
     effective_quality,
     is_kick_channel,
+    is_nico_channel,
 )
 from stream_archive.recorder.common import _redact_credentials
 
@@ -213,6 +214,16 @@ class StreamlinkMixin:
             # a browser when one is installed.
             _, plugin_class, resolved_url = self._session.resolve_url(channel_url(channel))
             plugin = plugin_class(self._session, resolved_url, options={})
+            streams = plugin.streams()
+        elif is_nico_channel(channel):
+            # No proxy loop. The built-in nicolive plugin logs in with
+            # the account session and holds a viewing seat while it
+            # streams. Without a session the plugin runs logged out, and
+            # member-only programs then return no streams.
+            _, plugin_class, resolved_url = self._session.resolve_url(channel_url(channel))
+            session = self._config.nico.user_session
+            options = {"user-session": session} if session else {}
+            plugin = plugin_class(self._session, resolved_url, options=options)
             streams = plugin.streams()
         else:
             url = channel_url(channel, login)

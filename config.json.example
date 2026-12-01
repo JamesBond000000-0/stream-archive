@@ -50,6 +50,11 @@
             "listen_port": 8788
         }
     },
+    "nico": {
+        "enabled": false,
+        "user_session": "${NICO_USER_SESSION}",
+        "push_state_file": "nico_push.json"
+    },
     "api": {
         "enabled": false,
         "key": ""

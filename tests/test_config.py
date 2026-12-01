@@ -49,6 +49,9 @@ def test_valid_config_passes_and_sets_defaults():
     assert config.telegram_live.resume_hold_seconds == 0
     assert config.telegram_live.resume_max_retries == 3
     assert config.telegram_live.resume_retry_delay_seconds == 5
+    assert config.nico.enabled is False
+    assert config.nico.user_session == ""
+    assert config.nico.push_state_file == "nico_push.json"
     assert config.retention_days == 0
     assert config.channel_preferred_qualities == {}
     assert config.update_check.enabled is True
