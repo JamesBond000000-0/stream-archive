@@ -25,6 +25,9 @@ dependencies = [
     "aiohttp>=3.9",
     "cryptography>=42.0",
     "pydantic>=2.13.4",
+    # Windows Python has no IANA time zone database, so zoneinfo needs this
+    # package there. Other platforms use the system database.
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.scripts]
