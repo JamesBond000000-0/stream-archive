@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import signal
 
 import pytest
 from aiohttp import ClientSession, ClientTimeout
@@ -241,3 +242,31 @@ def test_shutdown_cancels_uploads_before_streamer_close():
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=5))
     assert calls == ["streamer", "notifier"]
+
+
+def test_signal_setup_falls_back_when_the_loop_has_no_signal_handlers(monkeypatch):
+    # Windows event loops raise NotImplementedError from add_signal_handler.
+    # Startup must not crash there: the setup falls back to plain signal
+    # handlers, and a signal still sets the shutdown event.
+    async def scenario():
+        loop = asyncio.get_running_loop()
+
+        def no_signal_handlers(*args, **kwargs):
+            raise NotImplementedError
+
+        monkeypatch.setattr(loop, "add_signal_handler", no_signal_handlers)
+        old_int = signal.getsignal(signal.SIGINT)
+        old_term = signal.getsignal(signal.SIGTERM)
+        try:
+            scheduler_module._setup_signal_handlers()
+            fallback = signal.getsignal(signal.SIGINT)
+            assert callable(fallback) and fallback is not old_int
+            fallback(signal.SIGINT, None)
+            await asyncio.sleep(0.05)
+            assert scheduler_module._shutdown_event is not None
+            assert scheduler_module._shutdown_event.is_set()
+        finally:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
+
+    asyncio.run(scenario())

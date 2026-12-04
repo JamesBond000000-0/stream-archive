@@ -62,8 +62,17 @@ def _setup_signal_handlers() -> None:
     # handler can set the event between the value check and the waiter of
     # Event.wait(), and the poll loop then misses the wakeup.
     loop = asyncio.get_running_loop()
-    loop.add_signal_handler(signal.SIGTERM, handle_signal, signal.SIGTERM)
-    loop.add_signal_handler(signal.SIGINT, handle_signal, signal.SIGINT)
+    try:
+        loop.add_signal_handler(signal.SIGTERM, handle_signal, signal.SIGTERM)
+        loop.add_signal_handler(signal.SIGINT, handle_signal, signal.SIGINT)
+    except NotImplementedError:
+        # Windows event loops have no signal handlers. Use plain handlers
+        # so Ctrl+C still shuts the app down cleanly.
+        def _fallback(signum: int, _frame: object) -> None:
+            loop.call_soon_threadsafe(handle_signal, signum)
+
+        signal.signal(signal.SIGINT, _fallback)
+        signal.signal(signal.SIGTERM, _fallback)
 
 
 async def _healthz(request: web.Request) -> web.Response:
