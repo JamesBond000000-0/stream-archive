@@ -631,5 +631,47 @@ class TelegramLiveStreamer:
         await client(DiscardGroupCallRequest(call=call))
         logger.info("[telegram_live] Live ended on Telegram channel %s", telegram_info.get("peer_id"))
 
+    async def end_leftover_calls(self) -> int:
+        """End the group calls a dead run left open. Returns how many ended.
+
+        A run that dies mid-stream never sends the end call, so the
+        live stays open on Telegram and blocks the next stream of that
+        channel: one channel holds one call. The startup sweep reads
+        each monitored channel that has a stored peer and ends the
+        call that is still open.
+
+        Never raises. A channel that fails only logs a warning, and a
+        dead session ends the sweep with the count so far. A live the
+        user started by hand in a restream channel ends too: the app
+        cannot tell it apart from a leftover.
+        """
+        if not self.enabled:
+            return 0
+        from telethon.tl.functions.channels import GetFullChannelRequest
+        from telethon.tl.functions.phone import DiscardGroupCallRequest
+
+        try:
+            client = await self.connect()
+        except Exception:
+            logger.warning("[telegram_live] Leftover live sweep skipped: connect failed", exc_info=True)
+            return 0
+        ended = 0
+        for channel, peer_id in self._config.channel_telegram_peers.items():
+            if channel not in self._config.channels:
+                continue
+            try:
+                input_peer = await client.get_input_entity(peer_id)
+                full = await client(GetFullChannelRequest(channel=input_peer))
+                call = getattr(full.full_chat, "call", None)
+                if call is None:
+                    continue
+                await client(DiscardGroupCallRequest(call=call))
+            except Exception:
+                logger.warning("[telegram_live] Leftover live check failed for %s", channel, exc_info=True)
+                continue
+            ended += 1
+            logger.info("[telegram_live] Ended a leftover live for %s (call %s)", channel, getattr(call, "id", "?"))
+        return ended
+
     async def close(self) -> None:
         await self.disconnect()

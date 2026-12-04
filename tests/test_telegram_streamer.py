@@ -36,6 +36,8 @@ class FakeTelethonClient:
         self.uploads = []
         self.saved_messages = []
         self.forwarded = []
+        self.full_calls = {}
+        self.full_call_errors = set()
         self.authorized = True
         self.disconnected = False
 
@@ -81,6 +83,12 @@ class FakeTelethonClient:
             return types.SimpleNamespace(updates=[types.SimpleNamespace(call=call)])
         if name == "CreateChannelRequest":
             return types.SimpleNamespace(chats=[types.SimpleNamespace(id=777)])
+        if name == "GetFullChannelRequest":
+            peer_id = request.channel[1]
+            if peer_id in self.full_call_errors:
+                msg = "full channel read failed"
+                raise RuntimeError(msg)
+            return types.SimpleNamespace(full_chat=types.SimpleNamespace(call=self.full_calls.get(peer_id)))
         if name == "ToggleGroupCallRecordRequest":
             return types.SimpleNamespace()
         if name == "EditPhotoRequest":
@@ -456,3 +464,48 @@ def test_connect_rejects_a_session_that_is_not_logged_in(tmp_path):
 
     with pytest.raises(RuntimeError, match="stream-archive-setup-telegram-live"):
         asyncio.run(scenario())
+
+
+def test_end_leftover_calls_ends_an_active_call(tmp_path):
+    """A call a dead run left open gets one discard, and the count says so."""
+    streamer, client, _cfg = make_streamer(tmp_path, channel_telegram_peers={"ch": -100777})
+    client.full_calls = {-100777: types.SimpleNamespace(id=42, access_hash=99)}
+
+    async def scenario():
+        return await streamer.end_leftover_calls()
+
+    assert asyncio.run(scenario()) == 1
+    assert [type(r).__name__ for r in client.requests] == ["GetFullChannelRequest", "DiscardGroupCallRequest"]
+    discard = client.requests[1]
+    assert discard.call.id == 42
+    assert discard.call.access_hash == 99
+
+
+def test_end_leftover_calls_leaves_a_quiet_channel_alone(tmp_path):
+    """No open call means no discard: the sweep only reads the channel."""
+    streamer, client, _cfg = make_streamer(tmp_path, channel_telegram_peers={"ch": -100777})
+
+    async def scenario():
+        return await streamer.end_leftover_calls()
+
+    assert asyncio.run(scenario()) == 0
+    assert [type(r).__name__ for r in client.requests] == ["GetFullChannelRequest"]
+
+
+def test_end_leftover_calls_survives_one_bad_channel(tmp_path):
+    """One channel whose read fails must not stop the sweep or raise."""
+    streamer, client, _cfg = make_streamer(
+        tmp_path,
+        channels=["a", "b"],
+        channel_telegram_peers={"a": -100777, "b": -100888},
+    )
+    client.full_call_errors = {-100777}
+    client.full_calls = {-100888: types.SimpleNamespace(id=43, access_hash=98)}
+
+    async def scenario():
+        return await streamer.end_leftover_calls()
+
+    assert asyncio.run(scenario()) == 1
+    discards = [r for r in client.requests if type(r).__name__ == "DiscardGroupCallRequest"]
+    assert len(discards) == 1
+    assert discards[0].call.id == 43
