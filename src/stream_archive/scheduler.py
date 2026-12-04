@@ -309,6 +309,15 @@ async def run_scheduler() -> None:
         # waits for it: multi-GB files take minutes.
         repair_task = asyncio.create_task(_repair_after_boot(recorder))
         orphan_task = asyncio.create_task(recorder.run_orphan_cleanup_loop())
+        # A run that died mid-restream leaves its Telegram lives open,
+        # and an open call blocks the next stream of that channel. End
+        # the leftovers before the first start. The sweep never raises,
+        # and this guard keeps even a surprise failure off the start.
+        if telegram_streamer is not None and telegram_streamer.enabled:
+            try:
+                await telegram_streamer.end_leftover_calls()
+            except Exception:
+                logger.warning("[scheduler] Leftover Telegram live sweep failed", exc_info=True)
         await _run_loop(monitor, twitch_api, kick_api, config, recorder)
     except asyncio.CancelledError:
         logger.info("[scheduler] Scheduler task cancelled, shutting down")
