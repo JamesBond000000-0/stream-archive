@@ -18,6 +18,7 @@ from stream_archive.config import (
     category_allowed,
     is_kick_channel,
     is_nico_channel,
+    is_nico_program_channel,
     rename_channel_key,
 )
 from stream_archive.health import clear_degraded, set_degraded
@@ -72,6 +73,7 @@ class Monitor:
         self._warned_unknown_nico: set[str] = set()
         self._rename_deferred: set[str] = set()
         self._id_store_failed = False
+        self._program_drop_failed = False
         self._kick_api_error_logged = False
         self._nico_api_error_logged = False
         self._twitch_auth_alerted = False
@@ -211,41 +213,133 @@ class Monitor:
                         await self._supervise(ch, self._ensure_stopped(ch, config))
         nico_channels = [c for c in config.channels if is_nico_channel(c)]
         if nico_channels and nico_api is not None and config.nico.enabled:
-            try:
-                statuses = await nico_api.get_channel_statuses([bare_name(c) for c in nico_channels])
-            except Exception as e:
-                # Log one error per failure episode, like the Kick branch.
-                if not self._nico_api_error_logged:
-                    self._nico_api_error_logged = True
-                    logger.error("[monitor] nico get_channel_statuses failed: %s", e)
-                else:
-                    logger.debug("[monitor] nico get_channel_statuses still failing: %s", e)
+            # A program channel names one program, not a broadcaster.
+            # The broadcaster lookup cannot read it, so it polls apart.
+            program_channels = [c for c in nico_channels if is_nico_program_channel(c)]
+            broadcaster_channels = [c for c in nico_channels if not is_nico_program_channel(c)]
+            if broadcaster_channels:
+                await self._check_nico_broadcasters(broadcaster_channels, nico_api, config)
+            for ch in program_channels:
+                await self._check_nico_program(ch, nico_api, config)
+
+    async def _check_nico_broadcasters(self, channels: list[str], nico_api: NicoAPI, config: AppConfig) -> None:
+        """One poll pass over the Nico broadcaster channels."""
+        try:
+            statuses = await nico_api.get_channel_statuses([bare_name(c) for c in channels])
+        except Exception as e:
+            # Log one error per failure episode, like the Kick branch.
+            if not self._nico_api_error_logged:
+                self._nico_api_error_logged = True
+                logger.error("[monitor] nico get_channel_statuses failed: %s", e)
             else:
-                self._nico_api_error_logged = False
-                for ch in nico_channels:
-                    bare = bare_name(ch)
-                    status = statuses.get(bare)
-                    if status is None:
-                        # Fail-closed, like Kick. An unreadable page
-                        # counts as offline.
-                        if bare not in self._warned_unknown_nico:
-                            self._warned_unknown_nico.add(bare)
-                            logger.warning("[monitor] nico channel not found: %s", ch)
-                            logger.warning("[monitor] fail-closed policy: unknown nico id counts as offline: %s", ch)
+                logger.debug("[monitor] nico get_channel_statuses still failing: %s", e)
+        else:
+            self._nico_api_error_logged = False
+            for ch in channels:
+                bare = bare_name(ch)
+                status = statuses.get(bare)
+                if status is None:
+                    # Fail-closed, like Kick. An unreadable page
+                    # counts as offline.
+                    if bare not in self._warned_unknown_nico:
+                        self._warned_unknown_nico.add(bare)
+                        logger.warning("[monitor] nico channel not found: %s", ch)
+                        logger.warning("[monitor] fail-closed policy: unknown nico id counts as offline: %s", ch)
+                    if ch in self._live_channels:
+                        await self._supervise(ch, self._ensure_stopped(ch, config))
+                elif status.get("is_live"):
+                    # Nico reports no category, so the gate reads
+                    # None: a channel with a category filter never
+                    # starts from a Nico poll.
+                    if not category_allowed(config, ch, None):
+                        logger.info("[monitor] %s live in category %r, not in filter - skipping", ch, None)
                         if ch in self._live_channels:
                             await self._supervise(ch, self._ensure_stopped(ch, config))
-                    elif status.get("is_live"):
-                        # Nico reports no category, so the gate reads
-                        # None: a channel with a category filter never
-                        # starts from a Nico poll.
-                        if not category_allowed(config, ch, None):
-                            logger.info("[monitor] %s live in category %r, not in filter - skipping", ch, None)
-                            if ch in self._live_channels:
-                                await self._supervise(ch, self._ensure_stopped(ch, config))
-                            continue
-                        await self._supervise(ch, self._ensure_recording(ch, status.get("title"), None, None, config))
-                    elif ch in self._live_channels:
-                        await self._supervise(ch, self._ensure_stopped(ch, config))
+                        continue
+                    await self._supervise(ch, self._ensure_recording(ch, status.get("title"), None, None, config))
+                elif ch in self._live_channels:
+                    await self._supervise(ch, self._ensure_stopped(ch, config))
+
+    async def _check_nico_program(self, channel: str, nico_api: NicoAPI, config: AppConfig) -> None:
+        """One poll of a one-time Nico program channel.
+
+        The channel names one program, so the poll reads the program
+        page itself. A page that fails to read counts as offline, like
+        a broadcaster page. A program that has ended removes the
+        channel: its id never goes live again, so the registration
+        has done its work.
+        """
+        bare = bare_name(channel)
+        try:
+            program = await nico_api.get_program(bare)
+        except Exception as e:
+            # Log one error per failure episode, like the poll above.
+            if not self._nico_api_error_logged:
+                self._nico_api_error_logged = True
+                logger.error("[monitor] nico get_program failed: %s", e)
+            else:
+                logger.debug("[monitor] nico get_program still failing: %s", e)
+            return
+        if program is None:
+            if bare not in self._warned_unknown_nico:
+                self._warned_unknown_nico.add(bare)
+                logger.warning("[monitor] nico program not found: %s", channel)
+                logger.warning("[monitor] fail-closed policy: unknown nico program counts as offline: %s", channel)
+            if channel in self._live_channels:
+                await self._supervise(channel, self._ensure_stopped(channel, config))
+            return
+        self._warned_unknown_nico.discard(bare)
+        if program.get("is_live"):
+            # The category gate reads None, like the broadcaster poll.
+            if not category_allowed(config, channel, None):
+                logger.info("[monitor] %s live in category %r, not in filter - skipping", channel, None)
+                if channel in self._live_channels:
+                    await self._supervise(channel, self._ensure_stopped(channel, config))
+                return
+            await self._supervise(channel, self._ensure_recording(channel, program.get("title"), None, None, config))
+        elif channel in self._live_channels:
+            await self._supervise(channel, self._ensure_stopped(channel, config))
+        elif program.get("status") == "ENDED":
+            await self._drop_nico_program(channel, config)
+
+    async def _drop_nico_program(self, channel: str, config: AppConfig) -> None:
+        """Remove a one-time Nico program channel whose program ended.
+
+        The removal writes through the shared config path, like the
+        Twitch id store, so a restart does not bring the channel back.
+        A failed store keeps the channel, and the next pass retries.
+        """
+
+        def mutate(candidate: AppConfig) -> None:
+            if channel in candidate.channels:
+                candidate.channels.remove(channel)
+            candidate.channel_output_modes.pop(channel, None)
+            candidate.channel_youtube_hold_seconds.pop(channel, None)
+            candidate.channel_youtube_vod_upload.pop(channel, None)
+            candidate.channel_telegram_peers.pop(channel, None)
+            candidate.channel_telegram_icon_urls.pop(channel, None)
+            candidate.channel_preferred_qualities.pop(channel, None)
+            candidate.channel_categories.pop(channel, None)
+            candidate.channel_twitch_ids.pop(channel, None)
+
+        try:
+            apply_config_change(config, mutate)
+        except Exception:
+            if self._program_drop_failed:
+                logger.debug("[monitor] Nico program channel store still failing")
+            else:
+                self._program_drop_failed = True
+                logger.error("[monitor] failed to remove the ended Nico program %s", channel, exc_info=True)
+            return
+        self._program_drop_failed = False
+        self.remove_channel(channel)
+        logger.info("[monitor] %s ended; removed the one-time program channel", channel)
+        try:
+            await self.notifier.notify(
+                f"\u2139\ufe0f Nico program {channel} ended. The one-time registration was removed."
+            )
+        except Exception:
+            logger.error("[monitor] program removal notification failed for %s", channel, exc_info=True)
 
     async def handle_nico_live_start(self, program_id: str, nico_api: NicoAPI, config: AppConfig) -> None:
         """Push entry point: a followed broadcaster started a Nico program.

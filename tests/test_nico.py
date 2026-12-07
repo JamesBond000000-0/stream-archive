@@ -28,9 +28,11 @@ from stream_archive.nico_session import NicoSessionProvider
         ("nico:CO6789", "nico:co6789"),
         ("https://live.nicovideo.jp/watch/user/12345", "nico:12345"),
         ("https://live.nicovideo.jp/watch/co6789", "nico:co6789"),
-        # A program names one broadcast, not a channel.
-        ("https://live.nicovideo.jp/watch/lv12345", None),
-        ("nico:lv12345", None),
+        # A program names one broadcast: it maps to a one-time
+        # program channel, not to its broadcaster.
+        ("nico:lv12345", "nico:lv12345"),
+        ("nico:LV12345", "nico:lv12345"),
+        ("https://live.nicovideo.jp/watch/lv12345", "nico:lv12345"),
         ("nico:abc", None),
         ("nico:co", None),
         ("nico:", None),
@@ -47,6 +49,7 @@ def test_normalize_nico_channel_names(raw, expected):
     [
         ("nico:12345", "https://live.nicovideo.jp/watch/user/12345"),
         ("nico:co6789", "https://live.nicovideo.jp/watch/co6789"),
+        ("nico:lv12345", "https://live.nicovideo.jp/watch/lv12345"),
     ],
 )
 def test_nico_channel_url_and_bare_name(channel, url):
@@ -237,7 +240,23 @@ def test_get_program_resolves_the_broadcaster():
         "channel": "12345",
         "title": "Morning stream",
         "is_live": True,
+        "status": "ON_AIR",
     }
+
+
+def test_get_program_reports_a_scheduled_program_status():
+    scheduled = {**ON_AIR_PROGRAM, "status": "RELEASED"}
+
+    def handler(request):
+        return httpx.Response(200, text=_watch_page(scheduled))
+
+    api = _nico_api(handler)
+    result = asyncio.run(api.get_program("lv123456"))
+    assert result is not None
+    # A scheduled program is not live, but its status says it has not
+    # ended either: a one-time registration must keep waiting for it.
+    assert result["is_live"] is False
+    assert result["status"] == "RELEASED"
 
 
 def test_get_program_community_broadcaster():
@@ -253,6 +272,74 @@ def test_get_program_community_broadcaster():
     result = asyncio.run(api.get_program("lv123456"))
     assert result is not None
     assert result["channel"] == "co987"
+
+
+def test_profile_image_reads_the_user_icon():
+    def handler(request):
+        assert request.url.path == "/v1/users/12345"
+        body = {"data": {"user": {"icons": {"small": "https://img/small.jpg", "large": "https://img/large.jpg"}}}}
+        return httpx.Response(200, json=body)
+
+    api = _nico_api(handler)
+    assert asyncio.run(api.get_profile_image("12345")) == "https://img/large.jpg"
+
+
+def test_profile_image_default_avatar_counts_as_none():
+    def handler(request):
+        body = {
+            "data": {
+                "user": {
+                    "icons": {
+                        "small": "https://img.nicoprofile.nimg.jp/usericon/defaults/blank.jpg",
+                        "large": "https://img.nicoprofile.nimg.jp/usericon/defaults/blank.jpg",
+                    }
+                }
+            }
+        }
+        return httpx.Response(200, json=body)
+
+    api = _nico_api(handler)
+    assert asyncio.run(api.get_profile_image("12345")) is None
+
+
+def test_profile_image_unknown_user_is_none():
+    def handler(request):
+        return httpx.Response(404, json={})
+
+    api = _nico_api(handler)
+    assert asyncio.run(api.get_profile_image("12345")) is None
+
+
+def test_profile_image_reads_the_program_thumbnail():
+    program = {
+        **ON_AIR_PROGRAM,
+        "thumbnail": {
+            "small": "https://nicolive.cdn.nimg.jp/live/simg/img/blank_80x80.jpg",
+            "large": "https://nicolive.cdn.nimg.jp/live/simg/img/blank_192x144.jpg",
+            "huge": {
+                "s640x360": "https://listing.example/thumb_640.png",
+                "s352x198": "https://listing.example/thumb_352.png",
+            },
+        },
+    }
+
+    def handler(request):
+        assert request.url.path == "/watch/lv123456"
+        return httpx.Response(200, text=_watch_page(program))
+
+    api = _nico_api(handler)
+    # The small and large slots hold the blank placeholder. The huge
+    # block carries the real image, so it wins over the placeholders.
+    assert asyncio.run(api.get_profile_image("lv123456")) == "https://listing.example/thumb_640.png"
+
+
+def test_profile_image_community_has_no_read():
+    def handler(request):
+        msg = "no request expected"
+        raise AssertionError(msg)
+
+    api = _nico_api(handler)
+    assert asyncio.run(api.get_profile_image("co12345")) is None
 
 
 def test_get_program_rejects_a_non_program_id():

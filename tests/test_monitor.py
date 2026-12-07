@@ -874,6 +874,58 @@ def test_nico_branch_idle_when_disabled():
     assert rec.started == []
 
 
+def test_nico_program_channel_waits_records_and_leaves(tmp_path):
+    rec = FakeRecorder()
+    notifier = FakeNotifier()
+    mon = make_monitor(recorder=rec, notifier=notifier)
+    config = bound_config(tmp_path, channels=["nico:lv123456"], nico={"enabled": True})
+    nico = FakeNicoAPI(program={"channel": "12345", "title": "Future show", "is_live": False, "status": "RELEASED"})
+
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    # The poll reads the program page itself, never the broadcaster
+    # lookup, and a program that has not started yet keeps its place.
+    assert nico.program_calls == ["lv123456"]
+    assert nico.bare_ids == []
+    assert rec.started == []
+    assert "nico:lv123456" in config.channels
+
+    nico.program = {"channel": "12345", "title": "Future show", "is_live": True, "status": "ON_AIR"}
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    assert rec.started == ["nico:lv123456"]
+    assert rec.started_kwargs[0]["title"] == "Future show"
+
+    nico.program = {"channel": "12345", "title": "Future show", "is_live": False, "status": "ENDED"}
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    # The end stops the recording first. The channel leaves on the
+    # next pass, once no recording runs under it.
+    assert rec.stopped == ["nico:lv123456"]
+    assert "nico:lv123456" in config.channels
+
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    assert "nico:lv123456" not in config.channels
+    on_disk = json.loads((tmp_path / "config.json").read_text())
+    assert "nico:lv123456" not in on_disk["channels"]
+    assert any("nico:lv123456" in m for m in notifier.messages)
+
+
+def test_nico_program_channel_unreadable_page_keeps_the_channel():
+    rec = FakeRecorder()
+    mon = make_monitor(recorder=rec)
+    config = make_config(channels=["nico:lv123456"], nico={"enabled": True})
+    nico = FakeNicoAPI(program=None)
+
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    # Fail-closed like a broadcaster page: an unreadable program page
+    # counts as offline, but it never removes the registration.
+    assert rec.started == []
+    assert "nico:lv123456" in config.channels
+
+
 def test_nico_push_starts_a_monitored_channel():
     rec = FakeRecorder()
     mon = make_monitor(recorder=rec)

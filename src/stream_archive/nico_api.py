@@ -25,6 +25,7 @@ _BARE_ID_RE = re.compile(r"^(?:[0-9]+|co[0-9]+)$")
 # A user follow posts to the follow API host. A community follow
 # posts to the community site, and only after a check that the
 # community accepts new members at once.
+_USER_URL = "https://nvapi.nicovideo.jp/v1/users/{user_id}"
 _USER_FOLLOW_URL = "https://user-follow-api.nicovideo.jp/v1/user/followees/niconico-users/{user_id}.json"
 _FOLLOWING_USERS_URL = "https://nvapi.nicovideo.jp/v1/users/me/following/users?pageSize=100"
 _COMMUNITY_INFO_URL = "https://com.nicovideo.jp/api/v1/communities.json?community_ids={digits}"
@@ -134,6 +135,27 @@ def _program_entry(program: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _program_thumbnail(program: dict[str, Any]) -> str | None:
+    """Best program thumbnail URL of a parsed program, or None.
+
+    The huge block carries the real image even when the small and
+    large slots hold the blank placeholder, so it wins. A blank
+    placeholder never counts: a channel photo of it helps no one.
+    """
+    thumbnail = program.get("thumbnail")
+    if not isinstance(thumbnail, dict):
+        return None
+    candidates: list[Any] = []
+    huge = thumbnail.get("huge")
+    if isinstance(huge, dict):
+        candidates += [huge.get("s640x360"), huge.get("s352x198"), *huge.values()]
+    candidates += [thumbnail.get("large"), thumbnail.get("small")]
+    for url in candidates:
+        if isinstance(url, str) and url and "blank" not in url:
+            return url
+    return None
+
+
 class NicoAPI:
     """Watch-page reader for Nico channels and programs.
 
@@ -200,11 +222,13 @@ class NicoAPI:
         return out
 
     async def get_program(self, program_id: str) -> dict[str, Any] | None:
-        """One program as {channel, title, is_live}, or None.
+        """One program as {channel, title, is_live, status}, or None.
 
-        ``channel`` is the bare id of the broadcaster. A program whose
-        page cannot be read or parsed returns None, and so does an id
-        that is not a program id.
+        ``channel`` is the bare id of the broadcaster. ``status`` is
+        the raw program status (RELEASED, ON_AIR, ENDED), so a caller
+        can tell a program that has not started from one that has
+        ended. A program whose page cannot be read or parsed returns
+        None, and so does an id that is not a program id.
         """
         if not _PROGRAM_ID_RE.match(program_id):
             return None
@@ -212,7 +236,50 @@ class NicoAPI:
         if program is None:
             return None
         entry = _program_entry(program)
-        return {"channel": _supplier_bare_id(program), "title": entry["title"], "is_live": entry["is_live"]}
+        status = program.get("status")
+        return {
+            "channel": _supplier_bare_id(program),
+            "title": entry["title"],
+            "is_live": entry["is_live"],
+            "status": status if isinstance(status, str) else None,
+        }
+
+    async def get_profile_image(self, bare_id: str) -> str | None:
+        """Profile image URL of one channel, or None.
+
+        A user id reads the user API: its icons block carries the
+        avatar, and the default blank avatar counts as no image. A
+        program id reads the program page: its thumbnail block
+        carries the program image. A community id has no read here,
+        so it answers None. Every failure answers None: the caller
+        sets a Telegram channel photo, and a missing photo must
+        never break a stream start.
+        """
+        if bare_id.startswith("lv"):
+            program = await self._fetch_program(f"{_WATCH_BASE}/{bare_id}")
+            return _program_thumbnail(program) if program is not None else None
+        if not bare_id.isdigit():
+            return None
+        headers = {**self._headers(), **_FRONTEND_HEADERS}
+        try:
+            resp = await self.client.get(_USER_URL.format(user_id=bare_id), headers=headers)
+            resp.raise_for_status()
+            payload = resp.json()
+        except (httpx.HTTPError, ValueError) as e:
+            logger.warning("[nico_api] profile image fetch failed for %s: %s", bare_id, e)
+            return None
+        if not isinstance(payload, dict):
+            return None
+        data = payload.get("data")
+        user = data.get("user") if isinstance(data, dict) else None
+        icons = user.get("icons") if isinstance(user, dict) else None
+        if not isinstance(icons, dict):
+            return None
+        for key in ("large", "small"):
+            url = icons.get(key)
+            if isinstance(url, str) and url and "defaults/blank" not in url:
+                return url
+        return None
 
     async def follow(self, bare_id: str) -> bool:
         """Follow one broadcaster with the account session.

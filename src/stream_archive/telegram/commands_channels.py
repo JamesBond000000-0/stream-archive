@@ -6,6 +6,7 @@ from stream_archive.config import (
     bare_name,
     is_kick_channel,
     is_nico_channel,
+    is_nico_program_channel,
     normalize_channel_name,
 )
 from stream_archive.telegram.menu_state import is_error
@@ -45,7 +46,7 @@ class ChannelsCommands:
         if ch is None:
             reply = (
                 f"\u274c Invalid channel name: {value!r} "
-                "(use twitch:<name> for Twitch, kick:<name> for Kick, or nico:<user id> for Niconico)"
+                "(use twitch:<name> for Twitch, kick:<name> for Kick, or nico:<user id> / nico:lv<program id> for Niconico)"
             )
             return None, reply
         if monitored and ch not in self._config.channels:
@@ -96,8 +97,12 @@ class ChannelsCommands:
                 await self._kick_webhook.add_channel(ch)
         elif not is_nico_channel(ch):
             await self._eventsub.add_channel(ch)
-        if is_nico_channel(ch):
+        if is_nico_channel(ch) and not is_nico_program_channel(ch):
+            # A program channel has no broadcaster to follow. Its poll
+            # reads the program page itself, so it needs no follow.
             await self._follow_nico(ch)
+        if is_nico_program_channel(ch):
+            result = f"{result}\nOne-time program: it records when the program starts and leaves the list when it ends."
         note = await self._check_channel_now(ch)
         return f"{result}\n{note}" if note else result
 

@@ -39,8 +39,9 @@ _CHANNEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_]{0,24}$")
 _KICK_CHANNEL_RE = re.compile(
     r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,24}$"
 )  # slug: 1-25 chars, starts alphanumeric, then alphanumeric/_/-
-# A Nico channel is a user id (digits) or a community id (co + digits).
-_NICO_CHANNEL_RE = re.compile(r"^(?:[0-9]+|co[0-9]+)$")
+# A Nico channel is a user id (digits), a community id (co + digits),
+# or a one-time program id (lv + digits).
+_NICO_CHANNEL_RE = re.compile(r"^(?:[0-9]+|co[0-9]+|lv[0-9]+)$")
 _PROXY_RE = re.compile(r"^(https?|httpproxy)://")
 
 KICK_PREFIX = "kick:"
@@ -85,6 +86,11 @@ def is_kick_channel(channel: str) -> bool:
 
 def is_nico_channel(channel: str) -> bool:
     return channel.startswith(NICO_PREFIX)
+
+
+def is_nico_program_channel(channel: str) -> bool:
+    """True for a one-time Nico program channel (nico:lv<program id>)."""
+    return channel.startswith(f"{NICO_PREFIX}lv")
 
 
 def telegram_enabled(config: AppConfig) -> bool:
@@ -180,7 +186,7 @@ def channel_url(channel: str, login: str | None = None) -> str:
         return f"https://kick.com/{bare_name(channel)}"
     if is_nico_channel(channel):
         bare = bare_name(channel)
-        if bare.startswith("co"):
+        if bare.startswith(("co", "lv")):
             return f"https://live.nicovideo.jp/watch/{bare}"
         return f"https://live.nicovideo.jp/watch/user/{bare}"
     return f"https://twitch.tv/{login or bare_name(channel)}"
@@ -265,10 +271,10 @@ def normalize_channel_name(name: str) -> str | None:
 def _nico_url_channel(path: str) -> str | None:
     """Canonical nico channel of a live.nicovideo.jp watch path, or None.
 
-    Only the channel forms count: ``watch/user/<user id>`` and
-    ``watch/co<community id>``. A ``watch/lv<program id>`` path names
-    one program, not a channel, so it returns None like every other
-    path on the host.
+    The channel forms count: ``watch/user/<user id>``,
+    ``watch/co<community id>``, and ``watch/lv<program id>``. A program
+    path names one program, so it maps to a one-time program channel.
+    Every other path on the host returns None.
     """
     segments = path.split("/")
     if len(segments) == 3 and segments[0] == "watch" and segments[1] == "user" and segments[2].isdigit():

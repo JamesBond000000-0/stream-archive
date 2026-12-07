@@ -15,6 +15,9 @@ Two paths watch for a live start:
 - **Poll.** Each monitoring interval, the app reads the watch page of
   every monitored channel. A page that fails to read counts as
   offline, so a broken page stops a recording instead of holding it.
+  A program channel (below) polls its program page the same way.
+  Push does not cover it: a push names a broadcaster, not a program
+  channel.
 
 The stream itself comes from the built-in streamlink nicolive plugin.
 The plugin logs in with the account session and holds a viewing seat
@@ -56,12 +59,24 @@ while it streams.
 
 6. Add channels as `nico:<user id>` or `nico:co<community id>`, with
    `/add`, the web panel, or the config file. The user id is the number
-   in the user page URL (`https://www.nicovideo.jp/user/<id>`). A
-   program URL (`lv...`) names one program, not a channel, so the app
-   rejects it as a channel. `/remove` stops the monitoring but never
-   unfollows: the follow stays on the account until you remove it
-   there. A community that needs owner approval to join cannot be
-   followed this way; the app logs it and the poll covers the channel.
+   in the user page URL (`https://www.nicovideo.jp/user/<id>`).
+   `/remove` stops the monitoring but never unfollows: the follow
+   stays on the account until you remove it there. A community that
+   needs owner approval to join cannot be followed this way; the app
+   logs it and the poll covers the channel.
+
+   One program alone also works: add `nico:lv<program id>` or the
+   program URL (`https://live.nicovideo.jp/watch/lv<program id>`).
+   Add it before the program starts. The app records the program when
+   it starts, and it removes the channel when the program ends. The
+   removal also drops the channel's per-channel settings, and the
+   admin gets one notice. A program channel has no broadcaster to
+   follow, so push never covers it: the poll alone watches it.
+
+   With a Telegram destination, the channel photo comes from the
+   Nico image: the user avatar for a user channel, and the program
+   thumbnail for a program channel. A community channel gets no
+   photo, and a default blank avatar counts as no image.
 
 The push listener stores its subscription in `push_state_file`, next
 to `config.json`. The file holds the push private key, so the app

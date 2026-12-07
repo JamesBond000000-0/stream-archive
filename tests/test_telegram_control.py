@@ -305,6 +305,17 @@ def test_add_nico_channel_follows_the_broadcaster(tmp_path):
     assert nico_api.follow_calls == ["12345", "co6789"]
 
 
+def test_add_nico_program_url_registers_a_one_time_channel(tmp_path):
+    nico_api = FakeNicoAPI()
+    config, ctrl = make_nico_controller(tmp_path, nico_api)
+    text = asyncio.run(ctrl.handle_add(["https://live.nicovideo.jp/watch/lv123456"]))
+    assert text.startswith("Added")
+    assert "nico:lv123456" in config.channels
+    assert "nico:lv123456" in read_file(tmp_path)["channels"]
+    # A program has no broadcaster to follow, so no follow call runs.
+    assert nico_api.follow_calls == []
+
+
 def test_add_nico_follow_failure_keeps_the_add(tmp_path):
     nico_api = FakeNicoAPI(result=False)
     config, ctrl = make_nico_controller(tmp_path, nico_api)
@@ -2007,7 +2018,10 @@ def test_add_invalid_kick_channel_rejected(tmp_path):
     before = read_file(tmp_path)
     text = asyncio.run(ctrl.handle_add(["kick:"]))
     assert text.startswith("\u274c")
-    assert "use twitch:<name> for Twitch, kick:<name> for Kick, or nico:<user id> for Niconico" in text
+    assert (
+        "use twitch:<name> for Twitch, kick:<name> for Kick, or nico:<user id> / nico:lv<program id> for Niconico"
+        in text
+    )
     assert read_file(tmp_path) == before
     assert eventsub.added == []
     assert ctrl._kick_webhook.added == []

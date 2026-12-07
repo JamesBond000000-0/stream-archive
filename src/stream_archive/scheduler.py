@@ -106,18 +106,19 @@ async def _start_health_server(host: str = _HEALTH_HOST, port: int = _HEALTH_POR
     return runner
 
 
-def _profile_image_resolver(twitch_api: TwitchAPI, kick_api: KickAPI) -> Any:
+def _profile_image_resolver(twitch_api: TwitchAPI, kick_api: KickAPI, nico_api: NicoAPI) -> Any:
     """Build the Telegram channel photo lookup: channel -> image URL.
 
     A failure answers None. The streamer treats icons as best effort,
     so a platform outage must not surface in the stream start path.
-    Nico has no profile image lookup here, so its channels answer None.
+    A Nico channel reads its own image: a user avatar, or the program
+    thumbnail of a one-time program channel.
     """
 
     async def resolve(channel: str) -> str | None:
         try:
             if is_nico_channel(channel):
-                return None
+                return await nico_api.get_profile_image(bare_name(channel))
             if is_kick_channel(channel):
                 return await kick_api.get_profile_image(bare_name(channel))
             return await twitch_api.get_profile_image(bare_name(channel))
@@ -266,7 +267,7 @@ async def run_scheduler() -> None:
         nico_api = NicoAPI(config, http=shared_http, sessions=nico_sessions)
 
         if telegram_streamer is not None:
-            telegram_streamer.set_profile_image_resolver(_profile_image_resolver(twitch_api, kick_api))
+            telegram_streamer.set_profile_image_resolver(_profile_image_resolver(twitch_api, kick_api, nico_api))
 
         eventsub = EventSubClient(twitch_api, monitor, config)
         monitor.on_renamed = eventsub.rename_channel

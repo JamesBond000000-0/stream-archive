@@ -45,7 +45,7 @@ class SystemCommands:
             "/help - this list\n"
             "/status - current settings\n"
             "/channels - monitored channels\n"
-            "/add <channel|twitch:<channel>|kick:<channel>|nico:<user id>|url> - start monitoring a channel (twitch:<name>, kick:<name>, nico:<user id>, or a twitch.tv/kick.com profile URL)\n"
+            "/add <channel|twitch:<channel>|kick:<channel>|nico:<user id>|url> - start monitoring a channel (twitch:<name>, kick:<name>, nico:<user id>, nico:lv<program id>, or a profile or program URL)\n"
             "/remove <channel|twitch:<channel>|kick:<channel>|nico:<user id>|url> - stop monitoring a channel\n"
             "/retention <days> - recording retention\n"
             "/mode [channel] <disk|youtube|both|telegram|telegram_both|default> - output mode (per-channel override when a channel is given)\n"
