@@ -341,12 +341,14 @@ class YouTubeStreamer:
         of 50 is enough: an account with more active broadcasts than that
         has a bigger problem than orphans.
         """
+        # No ``mine`` here: the list endpoint rejects it together with
+        # ``broadcastStatus`` (400 incompatibleParameters). The OAuth
+        # token already scopes the list to this account.
         payload = await self._request(
             "GET",
             "liveBroadcasts",
             params={
                 "part": "status,contentDetails,snippet",
-                "mine": "true",
                 "broadcastStatus": "active",
                 "maxResults": 50,
             },
