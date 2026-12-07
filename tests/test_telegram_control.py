@@ -107,6 +107,25 @@ class FakeEventSub:
         return "EventSub: TEST STATUS"
 
 
+class FakeNicoAPI:
+    """Records the follows /add asks for.
+
+    The real client returns False on failure and never raises. The
+    error knob exists to prove the add survives a broken client too.
+    """
+
+    def __init__(self, result=True, error=None):
+        self.follow_calls = []
+        self._result = result
+        self._error = error
+
+    async def follow(self, bare_id):
+        self.follow_calls.append(bare_id)
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+
 class FakeKickWebhook:
     def __init__(self):
         self.applied = []
@@ -162,11 +181,13 @@ def base_config():
 ADMIN_ID = 12345
 
 
-def make_controller(tmp_path, channels=None, recording=(), active=(), on_restart=None):
+def make_controller(tmp_path, channels=None, recording=(), active=(), on_restart=None, config_updates=None):
     """Write a valid config file, then load it typed, mirroring get_config()."""
     config = base_config()
     if channels is not None:
         config["channels"] = channels
+    if config_updates:
+        config.update(config_updates)
     (tmp_path / "config.json").write_text(json.dumps(config, indent=4))
     config = get_config(tmp_path / "config.json")
     recorder = FakeRecorder(active=active, recording=recording)
@@ -250,6 +271,93 @@ def test_add_persists_and_updates_live(tmp_path):
     assert "twitch:newch" in text
     assert "twitch:newch" in read_file(tmp_path)["channels"]
     assert "twitch:newch" in config.channels
+
+
+def test_add_nico_channel_skips_platform_bindings(tmp_path):
+    config, ctrl, _, _, eventsub = make_controller(tmp_path)
+    text = asyncio.run(ctrl.handle_add(["nico:12345"]))
+    assert text.startswith("Added")
+    assert "nico:12345" in config.channels
+    assert "nico:12345" in read_file(tmp_path)["channels"]
+    # A nico channel binds neither an EventSub subscription nor a Kick
+    # webhook subscription, and stores no Twitch id.
+    assert eventsub.added == []
+    assert ctrl._kick_webhook.added == []
+    assert "nico:12345" not in config.channel_twitch_ids
+
+
+def make_nico_controller(tmp_path, nico_api):
+    """A controller with Nico on and a session, and the client bound."""
+    config, ctrl, _, _, _ = make_controller(
+        tmp_path, config_updates={"nico": {"enabled": True, "user_session": "test-session"}}
+    )
+    ctrl.bind_live_check(None, None, nico_api)
+    return config, ctrl
+
+
+def test_add_nico_channel_follows_the_broadcaster(tmp_path):
+    nico_api = FakeNicoAPI()
+    config, ctrl = make_nico_controller(tmp_path, nico_api)
+    text = asyncio.run(ctrl.handle_add(["nico:12345"]))
+    assert text.startswith("Added")
+    asyncio.run(ctrl.handle_add(["nico:co6789"]))
+    # One follow per add, with the bare id the follow calls take.
+    assert nico_api.follow_calls == ["12345", "co6789"]
+
+
+def test_add_nico_program_url_registers_a_one_time_channel(tmp_path):
+    nico_api = FakeNicoAPI()
+    config, ctrl = make_nico_controller(tmp_path, nico_api)
+    text = asyncio.run(ctrl.handle_add(["https://live.nicovideo.jp/watch/lv123456"]))
+    assert text.startswith("Added")
+    assert "nico:lv123456" in config.channels
+    assert "nico:lv123456" in read_file(tmp_path)["channels"]
+    # A program has no broadcaster to follow, so no follow call runs.
+    assert nico_api.follow_calls == []
+
+
+def test_add_nico_follow_failure_keeps_the_add(tmp_path):
+    nico_api = FakeNicoAPI(result=False)
+    config, ctrl = make_nico_controller(tmp_path, nico_api)
+    text = asyncio.run(ctrl.handle_add(["nico:12345"]))
+    assert text.startswith("Added")
+    assert "nico:12345" in config.channels
+    assert nico_api.follow_calls == ["12345"]
+
+
+def test_add_nico_broken_follow_client_keeps_the_add(tmp_path):
+    nico_api = FakeNicoAPI(error=RuntimeError("boom"))
+    config, ctrl = make_nico_controller(tmp_path, nico_api)
+    text = asyncio.run(ctrl.handle_add(["nico:12345"]))
+    assert text.startswith("Added")
+    assert "nico:12345" in config.channels
+
+
+def test_add_nico_without_nico_setup_does_not_follow(tmp_path):
+    nico_api = FakeNicoAPI()
+    config, ctrl, _, _, eventsub = make_controller(tmp_path)
+    ctrl.bind_live_check(None, None, nico_api)
+    text = asyncio.run(ctrl.handle_add(["nico:12345"]))
+    assert text.startswith("Added")
+    assert nico_api.follow_calls == []
+
+
+def test_add_twitch_channel_does_not_follow(tmp_path):
+    nico_api = FakeNicoAPI()
+    config, ctrl = make_nico_controller(tmp_path, nico_api)
+    text = asyncio.run(ctrl.handle_add(["twitch:newch"]))
+    assert text.startswith("Added")
+    assert nico_api.follow_calls == []
+
+
+def test_remove_nico_channel_keeps_the_follow(tmp_path):
+    nico_api = FakeNicoAPI()
+    config, ctrl = make_nico_controller(tmp_path, nico_api)
+    asyncio.run(ctrl.handle_add(["nico:12345"]))
+    text = asyncio.run(ctrl.handle_remove(["nico:12345"]))
+    assert text.startswith("Removed")
+    # The follow is the account's own state: /remove never undoes it.
+    assert nico_api.follow_calls == ["12345"]
 
 
 def test_add_duplicate_rejected(tmp_path):
@@ -1910,7 +2018,10 @@ def test_add_invalid_kick_channel_rejected(tmp_path):
     before = read_file(tmp_path)
     text = asyncio.run(ctrl.handle_add(["kick:"]))
     assert text.startswith("\u274c")
-    assert "use twitch:<name> for Twitch or kick:<name>" in text
+    assert (
+        "use twitch:<name> for Twitch, kick:<name> for Kick, or nico:<user id> / nico:lv<program id> for Niconico"
+        in text
+    )
     assert read_file(tmp_path) == before
     assert eventsub.added == []
     assert ctrl._kick_webhook.added == []

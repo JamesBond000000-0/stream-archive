@@ -3,7 +3,7 @@ import os
 import subprocess
 import threading
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from streamlink.exceptions import NoStreamsError, PluginError
 from streamlink.session.session import Streamlink
@@ -15,8 +15,12 @@ from stream_archive.config import (
     channel_url,
     effective_quality,
     is_kick_channel,
+    is_nico_channel,
 )
 from stream_archive.recorder.common import _redact_credentials
+
+if TYPE_CHECKING:
+    from stream_archive.nico_session import NicoSessionProvider
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +176,7 @@ class StreamlinkMixin:
     _session: Streamlink
     _plugin_loaded: bool
     _plugin_lock: threading.Lock
+    _nico_sessions: NicoSessionProvider
 
     def _load_plugin(self) -> None:
         """Load the plugins of ``plugin_dir`` into the session. Run this once.
@@ -213,6 +218,17 @@ class StreamlinkMixin:
             # a browser when one is installed.
             _, plugin_class, resolved_url = self._session.resolve_url(channel_url(channel))
             plugin = plugin_class(self._session, resolved_url, options={})
+            streams = plugin.streams()
+        elif is_nico_channel(channel):
+            # No proxy loop. The built-in nicolive plugin logs in with
+            # the account session and holds a viewing seat while it
+            # streams. The session provider picks the plugin login: the
+            # current session when one exists, else the email and
+            # password so the plugin logs in itself. With neither, the
+            # plugin runs logged out, and member-only programs then
+            # return no streams.
+            _, plugin_class, resolved_url = self._session.resolve_url(channel_url(channel))
+            plugin = plugin_class(self._session, resolved_url, options=self._nico_sessions.plugin_options())
             streams = plugin.streams()
         else:
             url = channel_url(channel, login)

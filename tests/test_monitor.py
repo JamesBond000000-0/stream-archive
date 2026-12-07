@@ -798,6 +798,158 @@ def test_kick_api_error_no_start_stop_or_raise():
     assert rec.stopped == []
 
 
+class FakeNicoAPI:
+    def __init__(self, statuses=None, program=None, error=None):
+        self.statuses = statuses
+        self.program = program
+        self.error = error
+        self.bare_ids = []
+        self.program_calls = []
+
+    async def get_channel_statuses(self, bare_ids):
+        self.bare_ids.append(list(bare_ids))
+        if self.error:
+            raise self.error
+        return self.statuses or {}
+
+    async def get_program(self, program_id):
+        self.program_calls.append(program_id)
+        if self.error:
+            raise self.error
+        return self.program
+
+
+NICO_STATUS_LIVE = {
+    "12345": {"is_live": True, "title": "Nico title", "game": None, "program_id": "lv123456", "author": "Some User"}
+}
+
+
+def test_nico_live_starts_and_offline_stops():
+    rec = FakeRecorder()
+    mon = make_monitor(recorder=rec)
+    config = make_config(channels=["nico:12345"], nico={"enabled": True})
+    nico = FakeNicoAPI(statuses=NICO_STATUS_LIVE)
+
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    # The status lookup uses the bare id, never the prefixed channel name.
+    assert nico.bare_ids == [["12345"]]
+    assert rec.started == ["nico:12345"]
+    assert rec.started_kwargs == [
+        {"channel": "nico:12345", "title": "Nico title", "game": None, "user_id": None, "login": None}
+    ]
+
+    nico.statuses = {"12345": {**NICO_STATUS_LIVE["12345"], "is_live": False}}
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    assert rec.stopped == ["nico:12345"]
+
+
+def test_nico_channels_skip_the_twitch_and_kick_branches():
+    rec = FakeRecorder()
+    mon = make_monitor(recorder=rec)
+    config = make_config(channels=["nico:12345"], nico={"enabled": True})
+    twitch = FakeTwitchAPI()
+    kick = FakeKickAPI()
+    nico = FakeNicoAPI(statuses=NICO_STATUS_LIVE)
+
+    asyncio.run(mon.check_channels(twitch, kick, config, nico_api=nico))
+
+    # The Twitch branch never resolves the nico id as a login, and the
+    # Kick branch never polls it as a slug.
+    assert twitch.resolve_calls == []
+    assert kick.slugs == []
+    assert rec.started == ["nico:12345"]
+
+
+def test_nico_branch_idle_when_disabled():
+    rec = FakeRecorder()
+    mon = make_monitor(recorder=rec)
+    config = make_config(channels=["nico:12345"])  # nico.enabled defaults to False
+    nico = FakeNicoAPI(statuses=NICO_STATUS_LIVE)
+
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    assert nico.bare_ids == []
+    assert rec.started == []
+
+
+def test_nico_program_channel_waits_records_and_leaves(tmp_path):
+    rec = FakeRecorder()
+    notifier = FakeNotifier()
+    mon = make_monitor(recorder=rec, notifier=notifier)
+    config = bound_config(tmp_path, channels=["nico:lv123456"], nico={"enabled": True})
+    nico = FakeNicoAPI(program={"channel": "12345", "title": "Future show", "is_live": False, "status": "RELEASED"})
+
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    # The poll reads the program page itself, never the broadcaster
+    # lookup, and a program that has not started yet keeps its place.
+    assert nico.program_calls == ["lv123456"]
+    assert nico.bare_ids == []
+    assert rec.started == []
+    assert "nico:lv123456" in config.channels
+
+    nico.program = {"channel": "12345", "title": "Future show", "is_live": True, "status": "ON_AIR"}
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    assert rec.started == ["nico:lv123456"]
+    assert rec.started_kwargs[0]["title"] == "Future show"
+
+    nico.program = {"channel": "12345", "title": "Future show", "is_live": False, "status": "ENDED"}
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    # The end stops the recording first. The channel leaves on the
+    # next pass, once no recording runs under it.
+    assert rec.stopped == ["nico:lv123456"]
+    assert "nico:lv123456" in config.channels
+
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    assert "nico:lv123456" not in config.channels
+    on_disk = json.loads((tmp_path / "config.json").read_text())
+    assert "nico:lv123456" not in on_disk["channels"]
+    assert any("nico:lv123456" in m for m in notifier.messages)
+
+
+def test_nico_program_channel_unreadable_page_keeps_the_channel():
+    rec = FakeRecorder()
+    mon = make_monitor(recorder=rec)
+    config = make_config(channels=["nico:lv123456"], nico={"enabled": True})
+    nico = FakeNicoAPI(program=None)
+
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+
+    # Fail-closed like a broadcaster page: an unreadable program page
+    # counts as offline, but it never removes the registration.
+    assert rec.started == []
+    assert "nico:lv123456" in config.channels
+
+
+def test_nico_push_starts_a_monitored_channel():
+    rec = FakeRecorder()
+    mon = make_monitor(recorder=rec)
+    config = make_config(channels=["nico:12345"], nico={"enabled": True})
+    nico = FakeNicoAPI(program={"channel": "12345", "title": "Push title", "is_live": True})
+
+    asyncio.run(mon.handle_nico_live_start("lv999", nico, config))
+
+    assert nico.program_calls == ["lv999"]
+    assert rec.started == ["nico:12345"]
+    assert rec.started_kwargs[0]["title"] == "Push title"
+
+
+def test_nico_push_ignores_an_unmonitored_channel():
+    rec = FakeRecorder()
+    mon = make_monitor(recorder=rec)
+    config = make_config(channels=["nico:12345"], nico={"enabled": True})
+    nico = FakeNicoAPI(program={"channel": "777", "title": "Other", "is_live": True})
+
+    asyncio.run(mon.handle_nico_live_start("lv999", nico, config))
+
+    assert rec.started == []
+
+
 def test_unknown_kick_slug_warned_once_no_start(caplog):
     rec = FakeRecorder()
     mon = make_monitor(recorder=rec)

@@ -354,6 +354,55 @@ def test_resolve_stream_all_proxies_fail_raises_nostreams(tmp_path, monkeypatch)
     ]
 
 
+def test_resolve_stream_nico_passes_the_user_session(tmp_path, monkeypatch):
+    rec = Recorder(make_config(tmp_path, nico={"enabled": True, "user_session": "session-value"}))
+    stream = FakeStream()
+    seen = {}
+
+    def resolve(url):
+        seen["url"] = url
+        return ("nicolive", FakePlugin, url)
+
+    monkeypatch.setattr(rec._session, "resolve_url", resolve)
+
+    def scripted_streams(self):
+        seen["options"] = self.options
+        return {"best": stream}
+
+    monkeypatch.setattr(FakePlugin, "streams", scripted_streams)
+
+    best, author, title, game = rec._resolve_stream("nico:12345", None, None)
+
+    assert best is stream
+    # The plugin resolves the channel's user watch page, and the account
+    # session reaches it as the user-session option.
+    assert seen["url"] == "https://live.nicovideo.jp/watch/user/12345"
+    assert seen["options"] == {"user-session": "session-value"}
+
+
+def test_resolve_stream_nico_uses_email_password_without_a_session(tmp_path, monkeypatch):
+    rec = Recorder(
+        make_config(tmp_path, nico={"enabled": True, "email": "me@example.com", "password": "test-password"})
+    )
+    stream = FakeStream()
+    seen = {}
+
+    monkeypatch.setattr(rec._session, "resolve_url", lambda url: ("nicolive", FakePlugin, url))
+
+    def scripted_streams(self):
+        seen["options"] = self.options
+        return {"best": stream}
+
+    monkeypatch.setattr(FakePlugin, "streams", scripted_streams)
+
+    best, author, title, game = rec._resolve_stream("nico:12345", None, None)
+
+    assert best is stream
+    # No session exists, so the plugin gets the account credentials
+    # and logs in itself for this resolve.
+    assert seen["options"] == {"email": "me@example.com", "password": "test-password"}
+
+
 def test_resolve_stream_nostreams_not_retried(tmp_path, monkeypatch):
     rec = Recorder(_make_proxy_config(tmp_path, ["httpproxy://u:p@h:1", "https://proxy2.example.com"]))
     calls = []

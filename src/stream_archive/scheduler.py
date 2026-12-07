@@ -9,13 +9,16 @@ from aiohttp import web
 
 from stream_archive import events
 from stream_archive.api import ControlAPI
-from stream_archive.config import AppConfig, bare_name, get_config, is_kick_channel, telegram_enabled
+from stream_archive.config import AppConfig, bare_name, get_config, is_kick_channel, is_nico_channel, telegram_enabled
 from stream_archive.eventsub import EventSubClient
 from stream_archive.http_client import build_http_client
 from stream_archive.kick_api import KickAPI
 from stream_archive.kick_webhook import KickWebhook
 from stream_archive.monitor import Monitor
 from stream_archive.mtproto_upload import MtprotoUploader
+from stream_archive.nico_api import NicoAPI
+from stream_archive.nico_push import NicoPushListener
+from stream_archive.nico_session import NicoSessionProvider
 from stream_archive.notifier import Notifier, NullNotifier
 from stream_archive.recorder import Recorder
 from stream_archive.telegram import TelegramController
@@ -112,15 +115,19 @@ async def _start_health_server(host: str = _HEALTH_HOST, port: int = _HEALTH_POR
     return runner
 
 
-def _profile_image_resolver(twitch_api: TwitchAPI, kick_api: KickAPI) -> Any:
+def _profile_image_resolver(twitch_api: TwitchAPI, kick_api: KickAPI, nico_api: NicoAPI) -> Any:
     """Build the Telegram channel photo lookup: channel -> image URL.
 
     A failure answers None. The streamer treats icons as best effort,
     so a platform outage must not surface in the stream start path.
+    A Nico channel reads its own image: a user avatar, or the program
+    thumbnail of a one-time program channel.
     """
 
     async def resolve(channel: str) -> str | None:
         try:
+            if is_nico_channel(channel):
+                return await nico_api.get_profile_image(bare_name(channel))
             if is_kick_channel(channel):
                 return await kick_api.get_profile_image(bare_name(channel))
             return await twitch_api.get_profile_image(bare_name(channel))
@@ -129,6 +136,23 @@ def _profile_image_resolver(twitch_api: TwitchAPI, kick_api: KickAPI) -> Any:
             return None
 
     return resolve
+
+
+def _start_nico_push(
+    monitor: Monitor, nico_api: NicoAPI, config: AppConfig, nico_sessions: NicoSessionProvider
+) -> NicoPushListener:
+    """Build and start the Nico push listener for this run.
+
+    The listener hands each live-start program id to the monitor in its
+    own task, so a slow program lookup never stalls the push loop.
+    """
+
+    async def _on_live_start(program_id: str) -> None:
+        asyncio.create_task(monitor.handle_nico_live_start(program_id, nico_api, config))
+
+    listener = NicoPushListener(config, _on_live_start, sessions=nico_sessions)
+    listener.start()
+    return listener
 
 
 async def run_scheduler() -> None:
@@ -167,6 +191,9 @@ async def run_scheduler() -> None:
     telegram_streamer: TelegramLiveStreamer | None = None
     recorder: Recorder | None = None
     kick_api: KickAPI | None = None
+    nico_api: NicoAPI | None = None
+    nico_sessions: NicoSessionProvider | None = None
+    nico_push: NicoPushListener | None = None
     eventsub: EventSubClient | None = None
     kick_webhook: KickWebhook | None = None
     updater: UpdateChecker | None = None
@@ -184,6 +211,10 @@ async def run_scheduler() -> None:
         # Without Telegram tokens the null object drops alerts and the
         # web panel controls the app. Both can run at once otherwise.
         notifier = Notifier(config) if telegram_enabled(config) else NullNotifier()
+        # One Nico session provider for every consumer: the API, the
+        # push listener, and the recorder all read the same session,
+        # so a re-login from any path reaches the others.
+        nico_sessions = NicoSessionProvider(config, notifier=notifier)
         health_runner = await _start_health_server()
 
         # Constructed unconditionally so a live /mode youtube|both always has a
@@ -201,7 +232,9 @@ async def run_scheduler() -> None:
                 "Telegram live streaming enabled (auto-create channels: %s)", config.telegram_live.auto_create_channels
             )
 
-        recorder = Recorder(config, youtube_streamer, notifier, telegram_streamer=telegram_streamer)
+        recorder = Recorder(
+            config, youtube_streamer, notifier, telegram_streamer=telegram_streamer, nico_sessions=nico_sessions
+        )
         monitor = Monitor(recorder, notifier)
 
         upload_hub = UploadHub()
@@ -240,9 +273,10 @@ async def run_scheduler() -> None:
         monitor.on_stopped = _maybe_auto_upload
 
         kick_api = KickAPI(config, http=shared_http)
+        nico_api = NicoAPI(config, http=shared_http, sessions=nico_sessions)
 
         if telegram_streamer is not None:
-            telegram_streamer.set_profile_image_resolver(_profile_image_resolver(twitch_api, kick_api))
+            telegram_streamer.set_profile_image_resolver(_profile_image_resolver(twitch_api, kick_api, nico_api))
 
         eventsub = EventSubClient(twitch_api, monitor, config)
         monitor.on_renamed = eventsub.rename_channel
@@ -282,7 +316,11 @@ async def run_scheduler() -> None:
         # authenticates there. Sessions end with the panel being off.
         control_api.set_session_checker(lambda request: webui._session_of(request) if config.web.enabled else None)
         webui.register_routes(kick_webhook)
-        telegram.bind_live_check(twitch_api, kick_api)
+        telegram.bind_live_check(twitch_api, kick_api, nico_api)
+
+        if config.nico.enabled and (nico_sessions.session or nico_sessions.has_credentials):
+            nico_push = _start_nico_push(monitor, nico_api, config, nico_sessions)
+            logger.info("[scheduler] Nico push listener enabled")
 
         await eventsub.start()
         await kick_webhook.apply_state()
@@ -318,7 +356,7 @@ async def run_scheduler() -> None:
                 await telegram_streamer.end_leftover_calls()
             except Exception:
                 logger.warning("[scheduler] Leftover Telegram live sweep failed", exc_info=True)
-        await _run_loop(monitor, twitch_api, kick_api, config, recorder)
+        await _run_loop(monitor, twitch_api, kick_api, config, recorder, nico_api=nico_api)
     except asyncio.CancelledError:
         logger.info("[scheduler] Scheduler task cancelled, shutting down")
     finally:
@@ -328,6 +366,8 @@ async def run_scheduler() -> None:
             eventsub=eventsub,
             twitch_api=twitch_api,
             kick_api=kick_api,
+            nico_api=nico_api,
+            nico_push=nico_push,
             recorder=recorder,
             notifier=notifier,
             updater=updater,
@@ -428,13 +468,14 @@ async def _run_loop(
     kick_api: KickAPI,
     config: AppConfig,
     recorder: Recorder,
+    nico_api: NicoAPI | None = None,
 ) -> None:
     """Poll channels until shutdown. Keeps the 5s poll and 86400s restart constants."""
     assert _shutdown_event is not None
     next_cleanup: float | None = None
     while not _shutdown_event.is_set():
         try:
-            await monitor.check_channels(twitch_api, kick_api, config)
+            await monitor.check_channels(twitch_api, kick_api, config, nico_api=nico_api)
         except Exception as e:
             logger.error("[scheduler] Error in check_channels: %s", e, exc_info=True)
             await _pause(5)
@@ -482,6 +523,8 @@ async def _shutdown(
     eventsub: EventSubClient | None,
     twitch_api: TwitchAPI | None,
     kick_api: KickAPI | None,
+    nico_api: NicoAPI | None = None,
+    nico_push: NicoPushListener | None = None,
     recorder: Recorder | None,
     notifier: Notifier | None,
     updater: UpdateChecker | None,
@@ -528,6 +571,11 @@ async def _shutdown(
             await asyncio.gather(updater_task, return_exceptions=True)
         except Exception:
             logger.error("[scheduler] updater task cancel failed", exc_info=True)
+    if nico_push is not None:
+        try:
+            await nico_push.stop()
+        except Exception:
+            logger.error("[scheduler] nico push stop failed", exc_info=True)
     # Telegram drives every component that closes below. Stop the bot first,
     # or a command that arrives during the teardown window runs against a
     # closed recorder or API client.
@@ -589,6 +637,11 @@ async def _shutdown(
             await kick_api.close()
         except Exception:
             logger.error("[scheduler] kick api close failed", exc_info=True)
+    if nico_api is not None:
+        try:
+            await nico_api.close()
+        except Exception:
+            logger.error("[scheduler] nico api close failed", exc_info=True)
     if recorder is not None:
         deadline = asyncio.timeout(_SHUTDOWN_DEADLINE_S)
         try:
