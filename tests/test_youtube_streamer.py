@@ -182,6 +182,37 @@ def test_broadcast_status_reports_lifecycle_and_gone(tmp_path):
     asyncio.run(scenario())
 
 
+def test_list_active_broadcasts_sends_no_mine_param(tmp_path):
+    """The orphan sweep list call must not pair mine with broadcastStatus.
+
+    Regression: the API rejects that pair with a 400
+    incompatibleParameters error, so the sweep failed on every run
+    and never listed a broadcast.
+    """
+    creds = FakeCreds()
+    creds.valid = True
+    creds.expired = False
+    streamer, _ = make_streamer(tmp_path, creds)
+
+    async def scenario():
+        try:
+
+            async def capture(method, path, **kwargs):
+                assert (method, path) == ("GET", "liveBroadcasts")
+                params = kwargs["params"]
+                assert params["broadcastStatus"] == "active"
+                assert "mine" not in params
+                return {"items": [{"id": "b1"}, {"id": "b2"}]}
+
+            streamer._request = capture  # type: ignore[method-assign]
+            items = await streamer.list_active_broadcasts()
+            assert [item["id"] for item in items] == ["b1", "b2"]
+        finally:
+            await streamer.close()
+
+    asyncio.run(scenario())
+
+
 def test_broadcast_description_is_one_line_per_row():
     """The published description carries platform text, so canonicalize it."""
     description = build_video_description("author\nUrl: https://evil.example", "twitch:ch", "game\u2028x")
