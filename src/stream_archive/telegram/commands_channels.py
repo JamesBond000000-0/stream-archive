@@ -138,8 +138,9 @@ class ChannelsCommands:
         kick_api = getattr(self, "_kick_api", None)
         if twitch_api is None or kick_api is None:
             return None
+        nico_api = getattr(self, "_nico_api", None)
         try:
-            await self._monitor.check_channels(twitch_api, kick_api, self._config)
+            await self._monitor.check_channels(twitch_api, kick_api, self._config, nico_api=nico_api)
         except Exception:
             logger.warning("[telegram] Immediate check failed for %s", channel, exc_info=True)
             return None

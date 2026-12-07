@@ -1371,7 +1371,7 @@ def test_add_checks_live_status_at_once(tmp_path):
 
     ctrl.bind_live_check(_TwitchStub(), object())
 
-    async def live_sweep(twitch_api, kick_api, config):
+    async def live_sweep(twitch_api, kick_api, config, nico_api=None):
         monitor.sweeps.append(1)
         recorder._recording.add("twitch:newch")
 
@@ -1383,6 +1383,29 @@ def test_add_checks_live_status_at_once(tmp_path):
     kinds = [e["kind"] for e in events_mod.list_events()]
     assert "config" in kinds  # the add itself lands in the event feed
     events_mod.reset()
+
+
+def test_add_checks_a_live_nico_channel_at_once(tmp_path):
+    config, ctrl, recorder, monitor, eventsub = make_controller(
+        tmp_path, config_updates={"nico": {"enabled": True, "user_session": "test-session"}}
+    )
+    nico_api = FakeNicoAPI()
+    ctrl.bind_live_check(object(), object(), nico_api)
+    seen = []
+
+    async def live_sweep(twitch_api, kick_api, config, nico_api=None):
+        seen.append(nico_api)
+        if nico_api is not None:
+            recorder._recording.add("nico:12345")
+
+    monitor.check_channels = live_sweep  # type: ignore[method-assign]
+    text = asyncio.run(ctrl.handle_add(["nico:12345"]))
+    assert text.startswith("Added nico:12345")
+    # The instant sweep only covers the nico channel when the bound
+    # nico client reaches it. Before the fix the sweep got no client,
+    # so a channel added mid-stream waited for the next poll.
+    assert seen == [nico_api]
+    assert "is live - recording started." in text
 
 
 def test_reply_text_channel_submenu_mode(tmp_path):
