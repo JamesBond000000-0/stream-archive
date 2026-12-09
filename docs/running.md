@@ -48,6 +48,23 @@ docker compose logs -f
 
 `SIGTERM` and `SIGINT` trigger a graceful shutdown. All recordings stop. The active YouTube broadcasts go to `complete`. The scheduler exits with `[scheduler] Shutdown complete`.
 
+## WSL2
+
+Keep the data directory in the Linux filesystem, for example `~/stream-archive-data`. Do not put it on `/mnt/c`. File access across the Windows drive is slow, and chat files, logs, and tokens all cross it.
+
+Give the WSL2 virtual machine enough processors and memory. Set them in `%UserProfile%\.wslconfig` on the Windows side, then restart WSL from Windows PowerShell with `wsl --shutdown`:
+
+```ini
+[wsl2]
+processors=8
+memory=8GB
+swap=0
+```
+
+On Windows 11 you can also set `networkingMode=mirrored` in the same file. Mirrored networking shares the host network stack and can cut NAT overhead for many simultaneous connections. It needs a recent Windows 11 and WSL release.
+
+A restream-only deployment needs little disk. It still reads the channels, resolves each stream, and feeds one ffmpeg per restream. Set `record_chat` to `false` to skip chat capture. See [Many restreams on one host](youtube-setup.md) for the restream settings that keep the host load low.
+
 ## Health and readiness
 
 `/healthz` on port 9100 answers `200` while the process runs. It says nothing about the work: a full disk or dead credentials still read healthy. `/readyz` on the same port answers `200` with `{"ready": true, "degraded": [...]}` once the clients exist, `503` while starting. The `degraded` list names present problems (`disk_full`, `twitch_auth`, `kick_auth`, `youtube_auth`). Point an orchestrator at `/readyz` when it must tell starting apart from broken.

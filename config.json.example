@@ -85,7 +85,8 @@
         "forward_recording": true,
         "resume_hold_seconds": 0,
         "resume_max_retries": 3,
-        "resume_retry_delay_seconds": 5
+        "resume_retry_delay_seconds": 5,
+        "audio_mode": "copy"
     },
     "retention_days": 0,
     "preferred_quality": "best",
@@ -108,6 +109,7 @@
         "orphan_cleanup_hours": 3,
         "hold_seconds": 0,
         "fallback_to_telegram": false,
-        "max_broadcast_hours": 0
+        "max_broadcast_hours": 0,
+        "audio_mode": "copy"
     }
 }

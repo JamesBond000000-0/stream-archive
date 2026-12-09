@@ -28,7 +28,8 @@ The account must own or manage each target channel. One Telegram channel can hol
        "record": false,
        "title_timestamp": true,
        "post_chat_log": true,
-       "forward_recording": true
+       "forward_recording": true,
+       "audio_mode": "copy"
    }
    ```
 
@@ -79,6 +80,16 @@ An ingest can die mid-stream: the RTMP connection breaks while the source stream
 A clean source end (the broadcaster stops) always ends the call at once and forwards the recording, with or without resume.
 
 Telegram keeps an unfed RTMP call open and keeps its server-side recording running: in a live test the call was still open after 12 minutes with no input, a new feed on the same address continued it, and the recording held both fed parts (60 s + 60 s made a 118.9 s file). The recording joins what it got and cuts the silent gap out; it does not pad the gap. So a resumed stream stays one archive, a little shorter than the wall-clock stream. No keep-alive feed is needed during a hold, unlike YouTube.
+
+## Light restreaming
+
+Use mode `telegram` for restream only. The app then writes no disk file. It also skips the remux and the thumbnail at stream end. Mode `telegram_both` writes a disk file in the same read loop, so it costs disk bandwidth per stream.
+
+Each restream copies the source video. It does not encode video. The audio track also needs no encoder by default: `telegram_live.audio_mode` is `copy`. Twitch, Kick, and Niconico renditions carry AAC audio, so ffmpeg sends that track unchanged. A copy feeder that dies at once retries once with an encoded feeder on the same ingest. Set `"audio_mode": "encode"` only for a source with no AAC track. See [Settings](configuration.md).
+
+For a restream-only deployment, turn chat capture off. Set `record_chat` to `false` and `telegram_live.post_chat_log` to `false`. The app then starts no chat recorder per channel and posts no chat log file. Keep `telegram_live.record` at `false`. The app then starts no server-side recording, and no task polls Saved Messages for the file afterwards.
+
+Set `max_concurrent_telegram_streams` to a limit the host can feed. The limit stops the monitor from starting restreams that the host cannot carry. A lower `preferred_quality` cuts network traffic per restream, not CPU: the video path is a copy at every quality.
 
 ## Limits
 
