@@ -18,7 +18,13 @@ from stream_archive.config import (
     channel_url,
 )
 from stream_archive.health import clear_degraded, set_degraded
-from stream_archive.recorder.common import RECORDED_BY_MARKER, sanitize_filename, sanitize_metadata_text
+from stream_archive.recorder.common import (
+    FEED_READ_FAILED,
+    RECORDED_BY_MARKER,
+    FeedPump,
+    sanitize_filename,
+    sanitize_metadata_text,
+)
 from stream_archive.recorder.types import HoldState, Recording
 
 if TYPE_CHECKING:
@@ -628,58 +634,95 @@ class YoutubeOutputMixin:
         file the copy goes on to the end, and ``youtube_error`` names the
         failure. A source read failure returns ``(False, None)`` and keeps
         every byte written so far.
+
+        One reader thread per restream (``FeedPump``) reads the source
+        and writes the disk file. It hands chunks to this loop through a
+        bounded queue. A blocked read or a slow disk parks that thread
+        alone. The loop never waits on the shared default executor, so
+        many restreams cannot starve each other or the rest of the app.
         """
-        loop = asyncio.get_running_loop()
         ingest_error: str | None = None
         entry = self._recordings.get(channel)
         part_end = self._part_end(entry)
         # The task that builds the next part. A boundary waits for it, so
         # one split cannot start a create on every loop pass.
         split_task: asyncio.Task[Any] | None = None
-        while True:
-            if abandoned.is_set() and feeders:
-                for proc in list(feeders):
+        pump = FeedPump(fd, file_handle, channel=channel, tag="[youtube]")
+        pump.start()
+        fallback_tried = False
+        try:
+            while True:
+                if abandoned.is_set() and feeders:
+                    for proc in list(feeders):
+                        self._close_stdin(proc)
+                    feeders.clear()
+                if split_task is not None and split_task.done():
+                    split_task = None
+                    entry = self._recordings.get(channel) or entry
+                    part_end = self._part_end(entry)
+                if (
+                    part_end is not None
+                    and split_task is None
+                    and time.monotonic() >= part_end
+                    and not abandoned.is_set()
+                ):
+                    split_task = self._spawn_bg(
+                        self._start_next_part(channel, author, title, game, feeders, stderr_drains)
+                    )
+                item = await pump.get()
+                if item is None:
+                    return (True, ingest_error)
+                if item is FEED_READ_FAILED:
+                    return (False, ingest_error)
+                data = item
+                broken: list[Any] = []
+                for proc in feeders:
+                    stdin = getattr(proc, "stdin", None)
+                    if stdin is None:
+                        broken.append(proc)
+                        continue
+                    try:
+                        stdin.write(data)
+                        await stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
+                        ingest_error = f"YouTube ingest failed: {e}"
+                        broken.append(proc)
+                        logger.warning("[recorder] [youtube] %s %s", channel, ingest_error)
+                    except Exception as e:
+                        ingest_error = f"YouTube ingest failed: {e}"
+                        broken.append(proc)
+                        logger.error("[recorder] [youtube] %s %s", channel, ingest_error)
+                for proc in broken:
+                    if proc in feeders:
+                        feeders.remove(proc)
                     self._close_stdin(proc)
-                feeders.clear()
-            if split_task is not None and split_task.done():
-                split_task = None
-                entry = self._recordings.get(channel) or entry
-                part_end = self._part_end(entry)
-            if part_end is not None and split_task is None and time.monotonic() >= part_end and not abandoned.is_set():
-                split_task = self._spawn_bg(self._start_next_part(channel, author, title, game, feeders, stderr_drains))
-            try:
-                data = await loop.run_in_executor(None, fd.read, 65536)
-            except Exception as e:
-                logger.error("[recorder] [youtube] %s read error: %s", channel, e)
-                return (False, ingest_error)
-            if not data:
-                return (True, ingest_error)
-            if file_handle is not None:
-                # The archive volume can be slow. Write on the executor.
-                await loop.run_in_executor(None, file_handle.write, data)
-            broken: list[Any] = []
-            for proc in feeders:
-                stdin = getattr(proc, "stdin", None)
-                if stdin is None:
-                    broken.append(proc)
-                    continue
-                try:
-                    stdin.write(data)
-                    await stdin.drain()
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
-                    ingest_error = f"YouTube ingest failed: {e}"
-                    broken.append(proc)
-                    logger.warning("[recorder] [youtube] %s %s", channel, ingest_error)
-                except Exception as e:
-                    ingest_error = f"YouTube ingest failed: {e}"
-                    broken.append(proc)
-                    logger.error("[recorder] [youtube] %s %s", channel, ingest_error)
-            for proc in broken:
-                if proc in feeders:
-                    feeders.remove(proc)
-                self._close_stdin(proc)
-            if not feeders and file_handle is None:
-                return (False, ingest_error or "ffmpeg is not running")
+                if not feeders and file_handle is None:
+                    # A copy-mode feeder can die at once on a source with
+                    # no AAC track. Retry once with an encoded feeder on
+                    # the same ingest. The live feed continues from the
+                    # next chunk; a revoked broadcast never retries.
+                    if (
+                        not fallback_tried
+                        and not abandoned.is_set()
+                        and self._config.youtube.audio_mode == "copy"
+                        and entry is not None
+                        and (entry.get("youtube_info") or {}).get("rtmp_url")
+                    ):
+                        fallback_tried = True
+                        proc = None
+                        try:
+                            proc = await self._spawn_feeder(channel, entry.get("youtube_info"), audio_mode="encode")
+                        except Exception as e:
+                            logger.warning("[recorder] [youtube] %s encode fallback spawn failed: %s", channel, e)
+                        if proc is not None:
+                            feeders.append(proc)
+                            stderr_drains.append((proc, asyncio.create_task(self._read_ffmpeg_stderr(channel, proc))))
+                            ingest_error = None
+                            logger.warning("[recorder] [youtube] %s retrying the ingest with encoded audio", channel)
+                            continue
+                    return (False, ingest_error or "ffmpeg is not running")
+        finally:
+            pump.stop()
 
     def _part_end(self, entry: Any) -> float | None:
         """Monotonic time of the next split boundary, or None when off."""
@@ -770,11 +813,20 @@ class YoutubeOutputMixin:
             with suppress(Exception):
                 stdin.close()
 
-    async def _spawn_feeder(self, channel: str, youtube_info: dict[str, Any] | None) -> Any:
-        """Start the ffmpeg that feeds one ingest. None when ffmpeg is missing."""
+    async def _spawn_feeder(
+        self, channel: str, youtube_info: dict[str, Any] | None, audio_mode: str | None = None
+    ) -> Any:
+        """Start the ffmpeg that feeds one ingest. None when ffmpeg is missing.
+
+        Copy mode sends the source audio track unchanged. It needs no
+        audio encoder, so each restream costs demux and mux work only.
+        Encode mode re-encodes the audio to AAC 160k.
+        """
         rtmp_url = (youtube_info or {}).get("rtmp_url")
         if not rtmp_url:
             return None
+        mode = audio_mode or self._config.youtube.audio_mode
+        audio_args = ["-c:a", "copy"] if mode == "copy" else ["-c:a", "aac", "-b:a", "160k"]
         ffmpeg_cmd = [
             "ffmpeg",
             "-loglevel",
@@ -786,10 +838,7 @@ class YoutubeOutputMixin:
             "pipe:0",
             "-c:v",
             "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
+            *audio_args,
             "-max_muxing_queue_size",
             "1024",
             "-f",

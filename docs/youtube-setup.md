@@ -52,4 +52,12 @@ YouTube sets no limit on how long a stream runs, but it archives only a stream o
 
 At each boundary the app creates the next broadcast while the current one still runs, starts a second encoder on the same source feed, and ends the old broadcast about 20 seconds later. The feed is read once, so the disk file and the chat capture continue without a break. Each part has its own watch link: YouTube cannot move a broadcast to another video, so the app sends the new link in the Telegram alert.
 
+## Many restreams on one host
+
+Each restream copies the source video. It does not encode video. The audio track also needs no encoder by default: `youtube.audio_mode` is `copy`. Twitch and Kick renditions carry AAC audio, so ffmpeg sends that track unchanged. A copy feeder that dies at once retries once with an encoded feeder on the same ingest. Set `"audio_mode": "encode"` only for a source with no AAC track. See [Settings](configuration.md).
+
+For a restream-only deployment, also turn chat capture off. Set `record_chat` to `false` (and `kick.record_chat` to `false` for Kick channels). The app then starts no chat recorder per channel. Set `max_concurrent_youtube_streams` to a limit the host can feed. The limit stops the monitor from starting restreams that the host cannot carry. A lower `preferred_quality` cuts network traffic per restream, not CPU: the video path is a copy at every quality.
+
+Telegram restreams follow the same shape. `telegram_live.audio_mode` defaults to `copy`, and mode `telegram` writes no disk file. See [Light restreaming](telegram-live.md).
+
 The same login enables VOD uploads. The **Upload** button on a recording (Telegram **Recordings** menu and web panel) sends the finished file to YouTube as a video. The title comes from the file name. The privacy follows `youtube.privacy_status`. The per-channel auto-upload (`/vodupload`, panel channel card) uploads each finished recording at once. Each upload costs YouTube API quota: one `videos.insert` call per file.

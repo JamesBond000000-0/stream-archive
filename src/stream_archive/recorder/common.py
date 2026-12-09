@@ -1,7 +1,12 @@
 import asyncio
+import concurrent.futures
 import contextlib
+import logging
 import re
+import threading
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 #: Last line of the description of each broadcast this app makes. The
 #: orphan sweep trusts this line alone: a broadcast without it comes
@@ -58,6 +63,105 @@ async def _open_stream(stream: Any) -> Any:
     except asyncio.CancelledError:
         open_future.add_done_callback(_close_late_stream)
         raise
+
+
+#: Read size of a feed pump thread, in bytes. One thread reads one source.
+FEED_CHUNK_BYTES = 256 * 1024
+
+#: Chunks in flight between a feed pump thread and the event loop. The
+#: bound caps the queued bytes per restream. A full queue blocks the
+#: reader thread and gives backpressure.
+FEED_QUEUE_CHUNKS = 8
+
+#: Queue item that ends a feed after a source read or disk write error.
+#: The pump thread logs the cause before it sends this item.
+FEED_READ_FAILED = object()
+
+
+class FeedPump:
+    """Read one source on its own thread and hand chunks to the event loop.
+
+    A blocked read parks this thread alone. Many restreams therefore
+    cannot starve each other or the rest of the app through the shared
+    default executor, where each blocked read held a worker. The disk
+    file of a ``both`` mode is written on the same thread, before the
+    chunk reaches the loop, so a slow disk cannot stall the ingest
+    loop either.
+
+    ``get()`` answers bytes per chunk, None at source EOF, and
+    ``FEED_READ_FAILED`` after a read or disk write error.
+    """
+
+    def __init__(self, fd: Any, file_handle: Any, *, channel: str, tag: str) -> None:
+        self._fd = fd
+        self._file_handle = file_handle
+        self._channel = channel
+        self._tag = tag
+        self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=FEED_QUEUE_CHUNKS)
+        self._stop = threading.Event()
+        self._put_holder: list[concurrent.futures.Future[None]] = []
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def start(self) -> None:
+        """Start the reader thread. Call from the event loop thread."""
+        self._loop = asyncio.get_running_loop()
+        threading.Thread(target=self._reader, daemon=True, name="feed-reader").start()
+
+    def stop(self) -> None:
+        """End the reader thread. A read blocked in the source ends when
+        the caller closes the source. A queued put is cancelled here."""
+        self._stop.set()
+        if self._put_holder and not self._put_holder[0].done():
+            self._put_holder[0].cancel()
+
+    async def get(self) -> Any:
+        """Wait for the next chunk from the reader thread."""
+        return await self._queue.get()
+
+    def _deliver(self, item: Any) -> bool:
+        """Queue one chunk from the reader thread. False ends the thread."""
+        if self._stop.is_set() or self._loop is None:
+            return False
+        try:
+            fut = asyncio.run_coroutine_threadsafe(self._queue.put(item), self._loop)
+        except RuntimeError:
+            return False  # the loop is closed
+        if self._put_holder:
+            self._put_holder[0] = fut
+        else:
+            self._put_holder.append(fut)
+        try:
+            fut.result()
+        except Exception:
+            return False  # a cancelled put, or a closed loop
+        return True
+
+    def _reader(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data = self._fd.read(FEED_CHUNK_BYTES)
+            except Exception as e:
+                if self._stop.is_set():
+                    return
+                logger.error("[recorder] %s %s read error: %s", self._tag, self._channel, e)
+                self._deliver(FEED_READ_FAILED)
+                return
+            if not data:
+                self._deliver(None)
+                return
+            if self._stop.is_set():
+                return
+            if self._file_handle is not None:
+                try:
+                    self._file_handle.write(data)
+                except Exception as e:
+                    if self._stop.is_set():
+                        return
+                    logger.error("[recorder] %s %s disk write error: %s", self._tag, self._channel, e)
+                    self._deliver(FEED_READ_FAILED)
+                    return
+            if not self._deliver(data):
+                return
 
 
 def sanitize_filename(name: str) -> str:
