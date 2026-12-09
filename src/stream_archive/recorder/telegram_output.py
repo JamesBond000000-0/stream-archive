@@ -17,7 +17,7 @@ from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 from stream_archive.config import TELEGRAM_MODES, AppConfig, channel_url
-from stream_archive.recorder.common import sanitize_metadata_text
+from stream_archive.recorder.common import FEED_READ_FAILED, FeedPump, sanitize_metadata_text
 from stream_archive.recorder.types import Recording
 
 if TYPE_CHECKING:
@@ -195,7 +195,7 @@ class TelegramOutputMixin:
         loop = asyncio.get_running_loop()
         file_handle: Any = None
         feeder: Any = None
-        stderr_task: asyncio.Task[Any] | None = None
+        stderr_tasks: list[asyncio.Task[Any]] = []
         ingest_error: str | None = None
         clean = False
         try:
@@ -209,41 +209,67 @@ class TelegramOutputMixin:
             if feeder is None:
                 msg = f"[telegram] {channel} ffmpeg could not start"
                 raise RuntimeError(msg)
-            stderr_task = asyncio.create_task(self._read_ffmpeg_stderr(channel, feeder))
-            while True:
-                try:
-                    data = await loop.run_in_executor(None, fd.read, 65536)
-                except Exception as e:
-                    logger.error("[recorder] [telegram] %s read error: %s", channel, e)
-                    break
-                if not data:
-                    clean = True
-                    break
-                if file_handle is not None:
-                    await loop.run_in_executor(None, file_handle.write, data)
-                if feeder is not None:
-                    stdin = getattr(feeder, "stdin", None)
-                    if stdin is None:
-                        ingest_error = "Telegram ingest closed"
-                        feeder = None
-                    else:
-                        try:
-                            stdin.write(data)
-                            await stdin.drain()
-                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
-                            ingest_error = f"Telegram ingest failed: {e}"
-                            logger.warning("[recorder] [telegram] %s %s", channel, ingest_error)
+            stderr_tasks.append(asyncio.create_task(self._read_ffmpeg_stderr(channel, feeder)))
+            # One reader thread per restream reads the source and writes
+            # the disk file. See FeedPump: a blocked read must not hold a
+            # shared default executor worker.
+            pump = FeedPump(fd, file_handle, channel=channel, tag="[telegram]")
+            pump.start()
+            fallback_tried = False
+            try:
+                while True:
+                    item = await pump.get()
+                    if item is None:
+                        clean = True
+                        break
+                    if item is FEED_READ_FAILED:
+                        break
+                    data = item
+                    if feeder is not None:
+                        stdin = getattr(feeder, "stdin", None)
+                        if stdin is None:
+                            ingest_error = "Telegram ingest closed"
                             feeder = None
-                        except Exception as e:
-                            ingest_error = f"Telegram ingest failed: {e}"
-                            logger.error("[recorder] [telegram] %s %s", channel, ingest_error)
-                            feeder = None
-                if feeder is None and file_handle is None:
-                    break
+                        else:
+                            try:
+                                stdin.write(data)
+                                await stdin.drain()
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
+                                ingest_error = f"Telegram ingest failed: {e}"
+                                logger.warning("[recorder] [telegram] %s %s", channel, ingest_error)
+                                feeder = None
+                            except Exception as e:
+                                ingest_error = f"Telegram ingest failed: {e}"
+                                logger.error("[recorder] [telegram] %s %s", channel, ingest_error)
+                                feeder = None
+                    if feeder is None and file_handle is None:
+                        # A copy-mode feeder can die at once on a source
+                        # with no AAC track. Retry once with an encoded
+                        # feeder on the same ingest.
+                        if (
+                            not fallback_tried
+                            and self._config.telegram_live.audio_mode == "copy"
+                            and (entry.get("telegram_info") or {}).get("rtmp_url")
+                        ):
+                            fallback_tried = True
+                            spare = await self._spawn_telegram_feeder(
+                                channel, entry.get("telegram_info"), audio_mode="encode"
+                            )
+                            if spare is not None:
+                                feeder = spare
+                                stderr_tasks.append(asyncio.create_task(self._read_ffmpeg_stderr(channel, feeder)))
+                                ingest_error = None
+                                logger.warning(
+                                    "[recorder] [telegram] %s retrying the ingest with encoded audio", channel
+                                )
+                                continue
+                        break
+            finally:
+                pump.stop()
         finally:
-            if stderr_task is not None:
+            if stderr_tasks:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await asyncio.gather(stderr_task, return_exceptions=True)
+                    await asyncio.gather(*stderr_tasks, return_exceptions=True)
             if feeder is not None:
                 await self._terminate(feeder)
             if file_handle is not None:
@@ -259,11 +285,20 @@ class TelegramOutputMixin:
             msg = f"[telegram] {channel} stream interrupted"
             raise RuntimeError(msg)
 
-    async def _spawn_telegram_feeder(self, channel: str, telegram_info: dict[str, Any] | None) -> Any:
-        """Start the ffmpeg that feeds one Telegram ingest. None when it cannot start."""
+    async def _spawn_telegram_feeder(
+        self, channel: str, telegram_info: dict[str, Any] | None, audio_mode: str | None = None
+    ) -> Any:
+        """Start the ffmpeg that feeds one Telegram ingest. None when it cannot start.
+
+        Copy mode sends the source audio track unchanged. It needs no
+        audio encoder, so each restream costs demux and mux work only.
+        Encode mode re-encodes the audio to AAC 160k.
+        """
         rtmp_url = (telegram_info or {}).get("rtmp_url")
         if not rtmp_url:
             return None
+        mode = audio_mode or self._config.telegram_live.audio_mode
+        audio_args = ["-c:a", "copy"] if mode == "copy" else ["-c:a", "aac", "-b:a", "160k"]
         ffmpeg_cmd = [
             "ffmpeg",
             "-loglevel",
@@ -275,10 +310,7 @@ class TelegramOutputMixin:
             "pipe:0",
             "-c:v",
             "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
+            *audio_args,
             "-max_muxing_queue_size",
             "1024",
             "-f",

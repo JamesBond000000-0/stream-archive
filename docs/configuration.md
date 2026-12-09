@@ -71,6 +71,7 @@ Keys marked **hand edit** stay read-only over the Telegram bot, the web panel, a
 | `telegram_live.title_timestamp` | no | `true` | Append the start time (app timezone) to each Telegram live stream title |
 | `telegram_live.post_chat_log` | no | `true` | Post the finished chat log file to the Telegram channel when a restream ends. Needs `record_chat` |
 | `telegram_live.forward_recording` | no | `true` | Forward the server-side recording from Saved Messages to the Telegram channel after the stream ends, and notify the operator with its link. Needs `telegram_live.record` |
+| `telegram_live.audio_mode` | no, hand edit | `copy` | Send the source audio track unchanged (`copy`), or re-encode it to AAC 160k (`encode`). Twitch and Kick renditions carry AAC audio. Copy needs no audio encoder per restream, so many simultaneous restreams cost much less CPU. A copy feeder that dies at once retries once with an encoded feeder. Set `encode` for a source with no AAC track |
 | `channel_telegram_icon_urls` | no | `{}` | Monitored channel -> profile image URL last set as the Telegram channel photo. The app maintains this; a hand edit forces a re-set at the next stream |
 | `disk.max_total_gb` | no | `0` | Delete the oldest archive files when the total exceeds this size in GB. `0` disables the cap |
 | `disk.check_interval_s` | no, hand edit | `60` | Seconds between disk watchdog checks |
@@ -83,6 +84,7 @@ Keys marked **hand edit** stay read-only over the Telegram bot, the web panel, a
 | `youtube.privacy_status` | no, hand edit | `unlisted` | Privacy of created YouTube broadcasts and VOD uploads: `public`, `unlisted`, or `private` |
 | `youtube.max_broadcast_hours` | no | `0` | Split one long restream into a chain of broadcasts of at most this many hours each. The next broadcast starts before the old one ends, so the live feed has no gap. Viewers of the old link move to the new one. `0` keeps one broadcast. YouTube archives a broadcast of 12 hours or less and may capture nothing longer, so `11` or `11.83` (11 h 50 m) is the useful value. The config keeps the length to the second. `/split` and the control API also take `11:50` and `11h50m` |
 | `youtube.hold_seconds` | no, hand edit | `0` | Keep the broadcast open this many seconds after the source stops. A return within the delay reuses the same broadcast. `0` ends the broadcast at once |
+| `youtube.audio_mode` | no, hand edit | `copy` | Send the source audio track unchanged (`copy`), or re-encode it to AAC 160k (`encode`). Twitch and Kick renditions carry AAC audio. Copy needs no audio encoder per restream, so many simultaneous restreams cost much less CPU. A copy feeder that dies at once retries once with an encoded feeder. Set `encode` for a source with no AAC track |
 | `channel_youtube_hold_seconds` | no | `{}` | Per-channel override of `youtube.hold_seconds`, for example `{"twitch:channel": 60}`. An absent entry uses the global value. A bare key means `twitch:` |
 | `channel_youtube_vod_upload` | no | `{}` | Per-channel YouTube auto-upload of finished recordings, for example `{"twitch:channel": true}`. An absent entry means off |
 
