@@ -71,7 +71,8 @@
         "record": false,
         "title_timestamp": true,
         "post_chat_log": true,
-        "forward_recording": true
+        "forward_recording": true,
+        "audio_mode": "copy"
     },
     "retention_days": 0,
     "preferred_quality": "best",
@@ -93,6 +94,7 @@
         "enable_auto_stop": false,
         "orphan_cleanup_hours": 3,
         "hold_seconds": 0,
-        "max_broadcast_hours": 0
+        "max_broadcast_hours": 0,
+        "audio_mode": "copy"
     }
 }

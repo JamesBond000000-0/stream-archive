@@ -279,6 +279,13 @@ class YouTubeConfig(BaseModel):
     #: whole stream. YouTube archives a broadcast of 12 hours or less, and
     #: it may capture nothing longer, so 11 is the useful value.
     max_broadcast_hours: NonNegativeFloat = 0
+    #: Copy the source audio track to YouTube (`copy`), or re-encode it to
+    #: AAC 160k (`encode`). Twitch and Kick renditions carry AAC audio, so
+    #: `copy` needs no audio encoder per restream and many simultaneous
+    #: restreams cost much less CPU. A copy-mode feeder that dies at once
+    #: falls back to one encode-mode feeder. Set `encode` for a source
+    #: with no AAC track.
+    audio_mode: Literal["copy", "encode"] = "copy"
 
     @field_validator("max_broadcast_hours")
     @classmethod
@@ -472,6 +479,12 @@ class TelegramLiveConfig(BaseModel):
     #: goes to the operator notification. Saved Messages itself has no
     #: shareable link.
     forward_recording: StrictBool = True
+    #: Copy the source audio track to Telegram (`copy`), or re-encode it
+    #: to AAC 160k (`encode`). Twitch and Kick renditions carry AAC
+    #: audio, so `copy` needs no audio encoder per restream. A copy-mode
+    #: feeder that dies at once falls back to one encode-mode feeder.
+    #: Set `encode` for a source with no AAC track.
+    audio_mode: Literal["copy", "encode"] = "copy"
 
     @model_validator(mode="after")
     def _require_creds_when_enabled(self) -> TelegramLiveConfig:

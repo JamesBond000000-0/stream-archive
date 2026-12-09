@@ -575,6 +575,151 @@ def test_feed_drops_the_ingest_when_the_broadcast_is_revoked(tmp_path):
     assert os.path.getsize(path) == 1024
 
 
+def test_feeder_audio_mode_controls_ffmpeg_args(tmp_path, monkeypatch):
+    """Copy mode sends the source audio unchanged; encode mode re-encodes it.
+
+    The argv is the contract. A silent change back to always-encode costs
+    one audio encoder per restream, and many restreams run at once.
+    """
+    seen: list[tuple[str, ...]] = []
+    info = {"rtmp_url": "rtmp://example.invalid/live/key"}
+
+    class DummyProc:
+        pass
+
+    async def fake_exec(*args, **kwargs):
+        # A background task from an earlier test may spawn an ffmpeg for
+        # another ingest while this test runs. Keep only this feeder.
+        if info["rtmp_url"] in args:
+            seen.append(tuple(args))
+        return DummyProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    async def scenario():
+        await Recorder(make_config(tmp_path))._spawn_feeder("ch", info)
+        cfg = make_config(tmp_path)
+        cfg.youtube.audio_mode = "encode"
+        await Recorder(cfg)._spawn_feeder("ch", info)
+
+    asyncio.run(scenario())
+
+    copy_args, encode_args = seen
+    assert copy_args[copy_args.index("-c:a") + 1] == "copy"
+    assert "160k" not in copy_args
+    assert encode_args[encode_args.index("-c:a") + 1] == "aac"
+    assert encode_args[encode_args.index("-b:a") + 1] == "160k"
+
+
+def test_feed_retries_once_with_encoded_feeder(tmp_path, monkeypatch):
+    """A copy feeder that breaks on write is replaced by an encoded feeder.
+
+    The live feed continues on the same ingest from the next chunk. The
+    chunk the broken feeder refused is lost: a live pipe cannot rewind.
+    """
+    rec = Recorder(make_config(tmp_path))
+    info = {"rtmp_url": "rtmp://example.invalid/live/key", "broadcast_id": "b1"}
+    rec._recordings["ch"] = {"tasks": [], "youtube_info": info, "filepath": None}
+
+    class ChunkStream:
+        def __init__(self):
+            self._chunks = [b"one", b"two"]
+
+        def read(self, n):
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def close(self):
+            pass
+
+    class BrokenStdin:
+        def write(self, data):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+    class RecordingStdin:
+        def __init__(self):
+            self.writes: list[bytes] = []
+
+        def write(self, data):
+            self.writes.append(data)
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+    recording_stdin = RecordingStdin()
+    spare = types.SimpleNamespace(stdin=recording_stdin, stderr=None)
+    modes: list[str | None] = []
+
+    async def fake_spawn(channel, youtube_info, audio_mode=None):
+        modes.append(audio_mode)
+        return spare
+
+    monkeypatch.setattr(rec, "_spawn_feeder", fake_spawn)
+    feeders: list = [types.SimpleNamespace(stdin=BrokenStdin(), stderr=None)]
+
+    async def scenario():
+        return await rec._feed("ch", "author", "Title", "Game", ChunkStream(), None, feeders, [], asyncio.Event())
+
+    assert asyncio.run(scenario()) == (True, None)
+    assert modes == ["encode"]
+    assert recording_stdin.writes == [b"two"]
+    assert feeders == [spare]
+
+
+def test_blocked_feed_reads_do_not_starve_default_executor(tmp_path):
+    """Blocked restream reads must not occupy the shared default executor.
+
+    More blocked reads than default workers: a probe on the default
+    executor still completes. The old loop read through that executor,
+    so each blocked read held a worker and the probe never ran.
+    """
+    rec = Recorder(make_config(tmp_path))
+    workers = min(32, (os.cpu_count() or 1) + 4)
+    count = workers + 2
+    release = threading.Event()
+    all_entered = threading.Event()
+    entered_lock = threading.Lock()
+    entered = 0
+
+    class BlockingStream:
+        def read(self, n):
+            nonlocal entered
+            with entered_lock:
+                entered += 1
+                if entered == count:
+                    all_entered.set()
+            release.wait(timeout=10)
+            return b""
+
+        def close(self):
+            pass
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        tasks = [
+            asyncio.create_task(
+                rec._feed(f"ch{i}", "author", "Title", "Game", BlockingStream(), None, [], [], asyncio.Event())
+            )
+            for i in range(count)
+        ]
+        await wait_until(lambda: all_entered.is_set(), timeout=10)
+        probe = await asyncio.wait_for(loop.run_in_executor(None, lambda: 42), timeout=5)
+        assert probe == 42
+        release.set()
+        results = await asyncio.gather(*tasks)
+        assert results == [(True, None)] * count
+
+    asyncio.run(scenario())
+
+
 def test_recording_task_failure_removes_entry(tmp_path, monkeypatch):
     rec = make_recorder(tmp_path, monkeypatch, stream=FakeFailingStream)
 
@@ -3451,3 +3596,106 @@ def test_telegram_both_create_failure_falls_back_to_disk(tmp_path, monkeypatch):
         await rec.stop("ch")
 
     asyncio.run(scenario())
+
+
+def test_telegram_feeder_audio_mode_controls_ffmpeg_args(tmp_path, monkeypatch):
+    """Copy mode sends the source audio unchanged; encode mode re-encodes it.
+
+    The argv is the contract. A silent change back to always-encode costs
+    one audio encoder per Telegram restream, and many run at once.
+    """
+    seen: list[tuple[str, ...]] = []
+    info = {"rtmp_url": "rtmps://example.invalid/s/KEY"}
+
+    class DummyProc:
+        pass
+
+    async def fake_exec(*args, **kwargs):
+        # A background task from an earlier test may spawn an ffmpeg for
+        # another ingest while this test runs. Keep only this feeder.
+        if info["rtmp_url"] in args:
+            seen.append(tuple(args))
+        return DummyProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    async def scenario():
+        await Recorder(make_config(tmp_path))._spawn_telegram_feeder("ch", info)
+        cfg = make_config(tmp_path)
+        cfg.telegram_live.audio_mode = "encode"
+        await Recorder(cfg)._spawn_telegram_feeder("ch", info)
+
+    asyncio.run(scenario())
+
+    copy_args, encode_args = seen
+    assert copy_args[copy_args.index("-c:a") + 1] == "copy"
+    assert "160k" not in copy_args
+    assert encode_args[encode_args.index("-c:a") + 1] == "aac"
+    assert encode_args[encode_args.index("-b:a") + 1] == "160k"
+
+
+def test_telegram_capture_retries_once_with_encoded_feeder(tmp_path, monkeypatch):
+    """A copy feeder that breaks on write is replaced by an encoded feeder.
+
+    The live feed continues on the same ingest from the next chunk. The
+    chunk the broken feeder refused is lost: a live pipe cannot rewind.
+    """
+    rec = Recorder(make_config(tmp_path), telegram_streamer=FakeTelegramStreamer())
+    info = {"rtmp_url": "rtmps://example.invalid/s/KEY", "peer_id": -100777}
+    rec._recordings["ch"] = {"tasks": [], "telegram_info": info, "filepath": None}
+
+    class ChunkStream:
+        def __init__(self):
+            self._chunks = [b"one", b"two"]
+
+        def open(self):
+            return self
+
+        def read(self, n):
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def close(self):
+            pass
+
+    class BrokenStdin:
+        def write(self, data):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+    class RecordingStdin:
+        def __init__(self):
+            self.writes: list[bytes] = []
+
+        def write(self, data):
+            self.writes.append(data)
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+    recording_stdin = RecordingStdin()
+    procs = [
+        types.SimpleNamespace(stdin=BrokenStdin(), stderr=None, returncode=0),
+        types.SimpleNamespace(stdin=recording_stdin, stderr=None, returncode=0),
+    ]
+    modes: list[str | None] = []
+
+    async def fake_spawn(channel, telegram_info, audio_mode=None):
+        modes.append(audio_mode)
+        return procs.pop(0)
+
+    monkeypatch.setattr(rec, "_spawn_telegram_feeder", fake_spawn)
+
+    async def scenario():
+        await rec._capture_and_send("ch", "Title", ChunkStream(), None)
+
+    asyncio.run(scenario())
+    assert modes == [None, "encode"]
+    assert recording_stdin.writes == [b"two"]
