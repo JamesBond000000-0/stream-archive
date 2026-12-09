@@ -429,11 +429,14 @@ class TelegramOutputMixin:
             finally:
                 pump.stop()
         finally:
+            # Terminate before the drain gather: the drain ends at
+            # feeder exit, and the feeder waits for its stdin EOF.
+            # Gathering first can hang until the caller cancels.
+            if feeder is not None:
+                await self._terminate(feeder)
             for _proc, drain in stderr_drains:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await asyncio.gather(drain, return_exceptions=True)
-            if feeder is not None:
-                await self._terminate(feeder)
             if file_handle is not None:
                 with contextlib.suppress(Exception):
                     await loop.run_in_executor(None, file_handle.close)

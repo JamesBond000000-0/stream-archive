@@ -65,8 +65,16 @@ async def _open_stream(stream: Any) -> Any:
         raise
 
 
-#: Read size of a feed pump thread, in bytes. One thread reads one source.
+#: Read size of a feed pump thread, in bytes, for a ``read1`` source.
 FEED_CHUNK_BYTES = 256 * 1024
+
+#: Read size for a source fd with no ``read1`` method. A plain
+#: ``read(n)`` on a buffered pipe waits until n bytes arrive or EOF.
+#: At a low bitrate a 256 KiB request parks the reader thread, the
+#: source mux pipe stays undrained, and the HLS segment readers fall
+#: behind the live edge until their segments expire (404). 64 KiB
+#: returns after the first pipe chunk, as the pre-pump loops read.
+FEED_READ_BYTES = 64 * 1024
 
 #: Chunks in flight between a feed pump thread and the event loop. The
 #: bound caps the queued bytes per restream. A full queue blocks the
@@ -136,10 +144,22 @@ class FeedPump:
             return False  # a cancelled put, or a closed loop
         return True
 
+    def _read_once(self) -> Any:
+        """Read one prompt chunk from the source.
+
+        ``read1`` returns after one raw read. A plain ``read`` waits
+        until the request fills or EOF, so cap that request at one
+        pipe-capacity chunk.
+        """
+        read1 = getattr(self._fd, "read1", None)
+        if callable(read1):
+            return read1(FEED_CHUNK_BYTES)
+        return self._fd.read(FEED_READ_BYTES)
+
     def _reader(self) -> None:
         while not self._stop.is_set():
             try:
-                data = self._fd.read(FEED_CHUNK_BYTES)
+                data = self._read_once()
             except Exception as e:
                 if self._stop.is_set():
                     return
