@@ -18,6 +18,7 @@ from streamlink.exceptions import NoStreamsError, PluginError
 
 from stream_archive import disk
 from stream_archive.recorder import Recorder, sanitize_filename
+from stream_archive.recorder.common import FEED_CHUNK_BYTES, FeedPump
 from stream_archive.recorder.core import _ENDED_CLEAN_GRACE_S
 from stream_archive.recorder.streamlink_source import _AudioOnlyStream
 from stream_archive.recorder.youtube_output import _YOUTUBE_DAILY_BUDGET
@@ -765,6 +766,69 @@ def test_blocked_feed_reads_do_not_starve_default_executor(tmp_path):
         release.set()
         results = await asyncio.gather(*tasks)
         assert results == [(True, None)] * count
+
+    asyncio.run(scenario())
+
+
+def test_feed_pump_reads_promptly_from_pipe_like_sources():
+    """The pump must not wait for a 256 KiB fill on a plain buffered read.
+
+    Regression: ``read(256 KiB)`` on a buffered pipe (the Nico mux
+    output) blocks until the request fills or EOF. The mux pipe then
+    stays undrained, the HLS readers fall behind the live edge, and
+    their segments expire (404). ``read1`` returns after one raw
+    read; a plain ``read`` stays capped at one pipe chunk.
+    """
+
+    class PlainSource:
+        def __init__(self):
+            self.sizes: list[int] = []
+            self._sent = False
+
+        def read(self, n):
+            self.sizes.append(n)
+            if self._sent:
+                return b""
+            self._sent = True
+            return b"data"
+
+    class Read1Source:
+        def __init__(self):
+            self.sizes: list[int] = []
+            self._sent = False
+
+        def read(self, n):
+            msg = "read must not be used when read1 exists"
+            raise AssertionError(msg)
+
+        def read1(self, n):
+            self.sizes.append(n)
+            if self._sent:
+                return b""
+            self._sent = True
+            return b"data"
+
+    async def scenario():
+        plain = PlainSource()
+        pump = FeedPump(plain, None, channel="ch", tag="[test]")
+        pump.start()
+        try:
+            assert await asyncio.wait_for(pump.get(), timeout=5) == b"data"
+            assert await asyncio.wait_for(pump.get(), timeout=5) is None
+        finally:
+            pump.stop()
+        # One pipe-capacity chunk per plain read, not a 256 KiB fill.
+        assert plain.sizes == [64 * 1024, 64 * 1024]
+
+        read1_source = Read1Source()
+        pump = FeedPump(read1_source, None, channel="ch", tag="[test]")
+        pump.start()
+        try:
+            assert await asyncio.wait_for(pump.get(), timeout=5) == b"data"
+            assert await asyncio.wait_for(pump.get(), timeout=5) is None
+        finally:
+            pump.stop()
+        assert read1_source.sizes == [FEED_CHUNK_BYTES, FEED_CHUNK_BYTES]
 
     asyncio.run(scenario())
 
