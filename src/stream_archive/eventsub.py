@@ -9,7 +9,7 @@ import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from stream_archive.config import AppConfig, bare_name, is_kick_channel
+from stream_archive.config import AppConfig, bare_name, is_kick_channel, is_nico_channel
 from stream_archive.http_client import error_text
 
 logger = logging.getLogger(__name__)
@@ -134,6 +134,8 @@ class EventSubClient:
             logger.debug("[eventsub] no live session, not subscribing %s", ", ".join(channels))
             return
         for channel in channels:
+            if is_kick_channel(channel) or is_nico_channel(channel):
+                continue  # EventSub is Twitch-only; other platforms have their own push.
             async with self._subs_lock:
                 if self._subscribed_fully(channel):
                     continue
@@ -232,7 +234,7 @@ class EventSubClient:
 
     async def sync_channels(self, channels: list[str]) -> None:
         """Match the live subscriptions to the given channel list."""
-        channels = [c for c in channels if not is_kick_channel(c)]
+        channels = [c for c in channels if not is_kick_channel(c) and not is_nico_channel(c)]
         # Take the work list under the lock, then run the round trips without
         # it, so a concurrent add_channel or remove_channel is not blocked.
         async with self._subs_lock:
@@ -282,7 +284,9 @@ class EventSubClient:
                 await self._subscribe_all()
                 self._subscribed = True
                 self._ready.set()
-                twitch_count = len([c for c in self._config.channels if not is_kick_channel(c)])
+                twitch_count = len(
+                    [c for c in self._config.channels if not is_kick_channel(c) and not is_nico_channel(c)]
+                )
                 logger.info(
                     "[eventsub] session connected, subscribed %d/%d channels",
                     len(self._subs),
@@ -345,7 +349,7 @@ class EventSubClient:
             logger.warning("[eventsub] shard status: %s", result.get("status"))
 
     async def _subscribe_all(self) -> None:
-        channels = [c for c in self._config.channels if not is_kick_channel(c)]
+        channels = [c for c in self._config.channels if not is_kick_channel(c) and not is_nico_channel(c)]
         user_ids = {c: self._config.channel_twitch_ids[c] for c in channels if c in self._config.channel_twitch_ids}
         unstored = [c for c in channels if c not in user_ids]
         if unstored:

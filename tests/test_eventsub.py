@@ -205,6 +205,36 @@ def test_subscribe_creates_online_and_offline_per_channel():
         assert all(kind in subs for subs in client._subs.values())
 
 
+def test_subscribe_all_skips_nico_channels(caplog):
+    """Nico channels never enter Twitch resolution or subscriptions.
+
+    Regression: the channel filter excluded only Kick, so every
+    conduit setup tried to resolve Nico numeric ids as Twitch
+    logins and logged a skip warning per Nico channel.
+    """
+    api = FakeTwitchAPI(user_ids={"ch1": "u1"})
+    resolve_calls: list[list[str]] = []
+    original_resolve = api.resolve_user_ids
+
+    async def recording_resolve(channels):
+        resolve_calls.append(list(channels))
+        return await original_resolve(channels)
+
+    api.resolve_user_ids = recording_resolve
+    client = make_client(api=api, config=make_config(channels=["twitch:ch1", "nico:12345"], nico={"enabled": True}))
+    client._conduit_id = "c1"
+    client._session_id = "s1"
+
+    with caplog.at_level("WARNING", logger="stream_archive.eventsub"):
+        asyncio.run(client._subscribe_all())
+        asyncio.run(client.sync_channels(["twitch:ch1", "nico:12345"]))
+
+    assert resolve_calls == [["ch1"]]
+    assert set(client._subs) == {"twitch:ch1"}
+    assert "could not resolve" not in caplog.text
+    assert "12345" not in caplog.text
+
+
 def test_409_resolves_existing_subscription_id():
     api = FakeTwitchAPI(user_ids={"ch": "u1"})
     api.create_status = 409
