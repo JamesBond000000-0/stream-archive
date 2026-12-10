@@ -230,6 +230,26 @@ def test_channel_statuses_unreadable_page_yields_no_entry():
     assert asyncio.run(_nico_api(garbage).get_channel_statuses(["12345"])) == {}
 
 
+def test_channel_statuses_timeout_log_names_the_error(caplog):
+    """A timeout with an empty message still logs its type and cause.
+
+    Regression: ``str(ConnectTimeout)`` is empty, so the fetch failure
+    logged a blank cause and a network outage looked like nothing.
+    """
+
+    def handler(request):
+        err = httpx.ConnectTimeout("", request=request)
+        err.__cause__ = OSError("[Errno -3] Temporary failure in name resolution")
+        raise err
+
+    with caplog.at_level("WARNING", logger="stream_archive.nico_api"):
+        assert asyncio.run(_nico_api(handler).get_channel_statuses(["12345"])) == {}
+
+    assert "watch page fetch failed" in caplog.text
+    assert "ConnectTimeout" in caplog.text
+    assert "Temporary failure in name resolution" in caplog.text
+
+
 def test_get_program_resolves_the_broadcaster():
     def handler(request):
         assert request.url.path == "/watch/lv123456"

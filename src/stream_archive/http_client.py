@@ -21,3 +21,24 @@ def build_http_client() -> httpx.AsyncClient:
         headers={"User-Agent": _USER_AGENT},
         follow_redirects=True,
     )
+
+
+def error_text(error: BaseException) -> str:
+    """One line of text that names a transport failure.
+
+    Timeout and connect exceptions often stringify to nothing, which
+    leaves a blank log line exactly when the cause matters. Include
+    the type name and the first cause message that carries text.
+    """
+    text = " ".join(str(error).split())
+    if text:
+        return text
+    parts = [type(error).__name__]
+    cause = error.__cause__
+    while cause is not None:
+        cause_text = " ".join(str(cause).split())
+        if cause_text:
+            parts.append(cause_text)
+            break
+        cause = cause.__cause__
+    return ": ".join(parts)
