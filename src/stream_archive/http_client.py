@@ -16,8 +16,13 @@ def build_http_client() -> httpx.AsyncClient:
     client and must close it with ``aclose()``. The function keeps no
     reference, so a caller can close it at any time.
     """
+    # The connect timeout covers DNS resolution too. Some resolvers
+    # take seconds for a name (a WSL mirrored-networking proxy drops
+    # AAAA queries, so every lookup waits out a timeout first), and a
+    # 5 s cap then fails healthy hosts. 15 s keeps slow-but-working
+    # resolvers usable; a truly dead host still fails in bounded time.
     return httpx.AsyncClient(
-        timeout=httpx.Timeout(10, connect=5),
+        timeout=httpx.Timeout(10, connect=15),
         headers={"User-Agent": _USER_AGENT},
         follow_redirects=True,
     )

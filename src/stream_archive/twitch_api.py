@@ -47,7 +47,7 @@ def _json_or_empty(resp: httpx.Response) -> dict[str, Any]:
 
 class TwitchAPI:
     def __init__(self, config: AppConfig, http: httpx.AsyncClient | None = None):
-        self.client = http if http is not None else httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5))
+        self.client = http if http is not None else httpx.AsyncClient(timeout=httpx.Timeout(10, connect=15))
         self._owns_client = http is None
         self._client_id = config.twitch_client_id
         self._client_secret = config.twitch_client_secret

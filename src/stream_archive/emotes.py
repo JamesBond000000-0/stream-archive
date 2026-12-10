@@ -54,7 +54,7 @@ def _own_client(client: httpx.AsyncClient | None) -> tuple[httpx.AsyncClient, bo
     """Client to use plus whether the caller must close it."""
     if client is not None:
         return client, False
-    return httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5)), True
+    return httpx.AsyncClient(timeout=httpx.Timeout(10, connect=15)), True
 
 
 async def _fetch_json(client: httpx.AsyncClient | None, url: str) -> Any | None:
