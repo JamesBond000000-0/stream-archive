@@ -101,7 +101,7 @@ class YouTubeStreamer:
         self._enable_auto_stop = yt.enable_auto_stop
         self._token_path = config.workdir / TOKEN_NAME
         self._credentials: Credentials | None = None
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(15, connect=5))
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(15, connect=15))
         self._refresh_lock = asyncio.Lock()
         #: Rollback tasks that outlived the await that started them.
         self._rollback_tasks: set[asyncio.Task[None]] = set()

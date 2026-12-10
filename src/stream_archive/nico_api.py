@@ -176,7 +176,7 @@ class NicoAPI:
             http
             if http is not None
             else httpx.AsyncClient(
-                timeout=httpx.Timeout(10, connect=5),
+                timeout=httpx.Timeout(10, connect=15),
                 headers={"User-Agent": _USER_AGENT},
                 follow_redirects=True,
             )
