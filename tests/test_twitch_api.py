@@ -401,3 +401,30 @@ def test_resolve_user_logins_empty_input_makes_no_request():
             await api.client.aclose()
 
     assert asyncio.run(scenario()) == {}
+
+
+def test_resolve_user_logins_timeout_log_names_the_error(caplog):
+    """A timeout with an empty message still logs its type and cause.
+
+    Regression: ``str(ConnectTimeout)`` is empty, so the resolve
+    failure logged a blank cause during a network outage.
+    """
+
+    def handler(request):
+        err = httpx.ConnectTimeout("", request=request)
+        err.__cause__ = OSError("[Errno -3] Temporary failure in name resolution")
+        raise err
+
+    api = make_api(handler)
+
+    async def scenario():
+        try:
+            await api.resolve_user_logins(["111"])
+        finally:
+            await api.client.aclose()
+
+    with caplog.at_level("ERROR", logger="stream_archive.twitch_api"), pytest.raises(httpx.ConnectTimeout):
+        asyncio.run(scenario())
+
+    assert "resolve_user_logins failed: ConnectTimeout" in caplog.text
+    assert "Temporary failure in name resolution" in caplog.text

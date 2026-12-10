@@ -22,6 +22,7 @@ from stream_archive.config import (
     rename_channel_key,
 )
 from stream_archive.health import clear_degraded, set_degraded
+from stream_archive.http_client import error_text
 
 if TYPE_CHECKING:
     from stream_archive.kick_api import KickAPI
@@ -117,7 +118,7 @@ class Monitor:
                     twitch_api, config, twitch_channels
                 )
             except (httpx.HTTPError, TimeoutError, ValueError, KeyError) as e:
-                logger.error("[monitor] Twitch identity resolve failed: %s", e)
+                logger.error("[monitor] Twitch identity resolve failed: %s", error_text(e))
                 await self._note_twitch_error(e)
                 twitch_ok = False
             if not user_ids:
@@ -130,7 +131,7 @@ class Monitor:
                 try:
                     streams = await twitch_api.get_live_streams(user_ids)
                 except (httpx.HTTPError, TimeoutError, ValueError, KeyError) as e:
-                    logger.error("[monitor] get_live_streams failed: %s", e)
+                    logger.error("[monitor] get_live_streams failed: %s", error_text(e))
                     await self._note_twitch_error(e)
                     twitch_ok = False
 

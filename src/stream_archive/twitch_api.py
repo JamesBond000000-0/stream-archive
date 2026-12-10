@@ -142,7 +142,7 @@ class TwitchAPI:
                 resp.raise_for_status()
                 resolved.update({user["id"]: user["login"] for user in resp.json()["data"]})
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
-            logger.error("[twitch_api] resolve_user_logins failed: %s", e)
+            logger.error("[twitch_api] resolve_user_logins failed: %s", error_text(e))
             raise
         return resolved
 
@@ -176,7 +176,7 @@ class TwitchAPI:
                 resp.raise_for_status()
                 streams.update({stream["user_id"]: stream for stream in resp.json()["data"]})
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
-            logger.error("[twitch_api] get_live_streams failed: %s", e)
+            logger.error("[twitch_api] get_live_streams failed: %s", error_text(e))
             raise
         return streams
 
