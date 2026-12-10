@@ -186,6 +186,15 @@ class NicoAPI:
         #: The shared session provider, when the scheduler wired one.
         #: Its session wins over the config value and can refresh.
         self._sessions = sessions
+        #: Bare ids whose last poll fetch failed at transport level
+        #: (timeout, connect, DNS). A transport failure proves nothing
+        #: about the channel state, unlike a page that answers.
+        self._transport_failed_ids: set[str] = set()
+
+    @property
+    def transport_failed_ids(self) -> set[str]:
+        """Bare ids from the last poll whose fetch failed at transport level."""
+        return set(self._transport_failed_ids)
 
     def _current_session(self) -> str:
         if self._sessions is not None:
@@ -202,7 +211,7 @@ class NicoAPI:
         try:
             resp = await self.client.get(url, headers=self._headers())
             resp.raise_for_status()
-        except httpx.HTTPError as e:
+        except httpx.HTTPStatusError as e:
             logger.warning("[nico_api] watch page fetch failed for %s: %s", url, error_text(e))
             return None
         return _parse_watch_page(resp.text)
@@ -210,13 +219,23 @@ class NicoAPI:
     async def get_channel_statuses(self, bare_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Map bare id to {is_live, title, game, program_id, author}.
 
-        An id whose page cannot be read or parsed is absent. The
-        monitor treats an absent id as offline.
+        An id whose page answers but cannot be parsed, or answers an
+        HTTP error status, is absent. The monitor treats an absent id
+        as offline. An id whose fetch fails at transport level (no
+        answer at all) stays absent too, but is listed in
+        ``transport_failed_ids`` so the monitor can treat it as
+        unknown instead of offline.
         """
         out: dict[str, dict[str, Any]] = {}
+        self._transport_failed_ids = set()
         for bare in bare_ids:
             url = f"{_WATCH_BASE}/{bare}" if bare.startswith("co") else f"{_WATCH_BASE}/user/{bare}"
-            program = await self._fetch_program(url)
+            try:
+                program = await self._fetch_program(url)
+            except httpx.TransportError as e:
+                logger.warning("[nico_api] watch page fetch failed for %s: %s", url, error_text(e))
+                self._transport_failed_ids.add(bare)
+                continue
             if program is None:
                 continue
             out[bare] = _program_entry(program)
@@ -257,7 +276,11 @@ class NicoAPI:
         never break a stream start.
         """
         if bare_id.startswith("lv"):
-            program = await self._fetch_program(f"{_WATCH_BASE}/{bare_id}")
+            try:
+                program = await self._fetch_program(f"{_WATCH_BASE}/{bare_id}")
+            except httpx.HTTPError as e:
+                logger.warning("[nico_api] profile image fetch failed for %s: %s", bare_id, error_text(e))
+                return None
             return _program_thumbnail(program) if program is not None else None
         if not bare_id.isdigit():
             return None
@@ -267,7 +290,7 @@ class NicoAPI:
             resp.raise_for_status()
             payload = resp.json()
         except (httpx.HTTPError, ValueError) as e:
-            logger.warning("[nico_api] profile image fetch failed for %s: %s", bare_id, e)
+            logger.warning("[nico_api] profile image fetch failed for %s: %s", bare_id, error_text(e))
             return None
         if not isinstance(payload, dict):
             return None
