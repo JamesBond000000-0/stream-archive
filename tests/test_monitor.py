@@ -805,6 +805,7 @@ class FakeNicoAPI:
         self.error = error
         self.bare_ids = []
         self.program_calls = []
+        self.transport_failed_ids: set[str] = set()
 
     async def get_channel_statuses(self, bare_ids):
         self.bare_ids.append(list(bare_ids))
@@ -842,6 +843,32 @@ def test_nico_live_starts_and_offline_stops():
     nico.statuses = {"12345": {**NICO_STATUS_LIVE["12345"], "is_live": False}}
     asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
 
+    assert rec.stopped == ["nico:12345"]
+
+
+def test_nico_transport_failure_keeps_a_live_recording():
+    """A poll fetch that fails at transport level proves nothing.
+
+    Regression: a connect timeout left the id absent from the
+    statuses, so the fail-closed branch stopped the live recording
+    and logged the channel as not found during a network outage.
+    """
+    rec = FakeRecorder()
+    mon = make_monitor(recorder=rec)
+    config = make_config(channels=["nico:12345"], nico={"enabled": True})
+    nico = FakeNicoAPI(statuses=NICO_STATUS_LIVE)
+
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+    assert rec.started == ["nico:12345"]
+
+    nico.statuses = {}
+    nico.transport_failed_ids = {"12345"}
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
+    assert rec.stopped == []
+
+    # A page that answers with no status still counts as offline.
+    nico.transport_failed_ids = set()
+    asyncio.run(mon.check_channels(FakeTwitchAPI(), FakeKickAPI(), config, nico_api=nico))
     assert rec.stopped == ["nico:12345"]
 
 

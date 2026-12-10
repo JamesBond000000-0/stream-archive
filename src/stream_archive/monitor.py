@@ -225,20 +225,27 @@ class Monitor:
 
     async def _check_nico_broadcasters(self, channels: list[str], nico_api: NicoAPI, config: AppConfig) -> None:
         """One poll pass over the Nico broadcaster channels."""
+        transport_failed: set[str] = set()
         try:
             statuses = await nico_api.get_channel_statuses([bare_name(c) for c in channels])
+            transport_failed = nico_api.transport_failed_ids
         except Exception as e:
             # Log one error per failure episode, like the Kick branch.
             if not self._nico_api_error_logged:
                 self._nico_api_error_logged = True
-                logger.error("[monitor] nico get_channel_statuses failed: %s", e)
+                logger.error("[monitor] nico get_channel_statuses failed: %s", error_text(e))
             else:
-                logger.debug("[monitor] nico get_channel_statuses still failing: %s", e)
+                logger.debug("[monitor] nico get_channel_statuses still failing: %s", error_text(e))
         else:
             self._nico_api_error_logged = False
             for ch in channels:
                 bare = bare_name(ch)
                 status = statuses.get(bare)
+                if status is None and bare in transport_failed:
+                    # No answer at all proves nothing about the channel.
+                    # Keep any live recording, like the Twitch unknown
+                    # path, instead of the fail-closed stop below.
+                    continue
                 if status is None:
                     # Fail-closed, like Kick. An unreadable page
                     # counts as offline.
@@ -277,9 +284,9 @@ class Monitor:
             # Log one error per failure episode, like the poll above.
             if not self._nico_api_error_logged:
                 self._nico_api_error_logged = True
-                logger.error("[monitor] nico get_program failed: %s", e)
+                logger.error("[monitor] nico get_program failed: %s", error_text(e))
             else:
-                logger.debug("[monitor] nico get_program still failing: %s", e)
+                logger.debug("[monitor] nico get_program still failing: %s", error_text(e))
             return
         if program is None:
             if bare not in self._warned_unknown_nico:

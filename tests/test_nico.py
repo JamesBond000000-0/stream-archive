@@ -250,6 +250,30 @@ def test_channel_statuses_timeout_log_names_the_error(caplog):
     assert "Temporary failure in name resolution" in caplog.text
 
 
+def test_channel_statuses_transport_failure_is_marked_unknown():
+    """A transport failure marks the id unknown; an HTTP error does not.
+
+    The monitor keeps a live recording for an unknown id (a connect
+    timeout during an outage), but still stops it for an absent id
+    whose page answered offline or with an error status.
+    """
+
+    def timeout_handler(request):
+        msg = ""
+        raise httpx.ConnectTimeout(msg, request=request)
+
+    def error_handler(request):
+        return httpx.Response(500, text="error")
+
+    timeout_api = _nico_api(timeout_handler)
+    assert asyncio.run(timeout_api.get_channel_statuses(["12345"])) == {}
+    assert timeout_api.transport_failed_ids == {"12345"}
+
+    error_api = _nico_api(error_handler)
+    assert asyncio.run(error_api.get_channel_statuses(["12345"])) == {}
+    assert error_api.transport_failed_ids == set()
+
+
 def test_get_program_resolves_the_broadcaster():
     def handler(request):
         assert request.url.path == "/watch/lv123456"
