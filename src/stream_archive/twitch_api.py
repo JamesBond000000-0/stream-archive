@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from stream_archive.config import AppConfig
+from stream_archive.http_client import error_text
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,7 @@ class TwitchAPI:
                 self._token_expires_at = time.monotonic() + float(data.get("expires_in", 3600))
             except (httpx.HTTPError, KeyError, ValueError) as e:
                 # Transport faults and a malformed body must reach the log.
-                logger.error("[twitch_api] Token request failed: %s", e)
+                logger.error("[twitch_api] Token request failed: %s", error_text(e))
                 raise
             else:
                 return self._token

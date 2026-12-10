@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from stream_archive.config import AppConfig
+from stream_archive.http_client import error_text
 from stream_archive.nico_session import NicoSessionProvider
 
 logger = logging.getLogger(__name__)
@@ -202,7 +203,7 @@ class NicoAPI:
             resp = await self.client.get(url, headers=self._headers())
             resp.raise_for_status()
         except httpx.HTTPError as e:
-            logger.warning("[nico_api] watch page fetch failed for %s: %s", url, e)
+            logger.warning("[nico_api] watch page fetch failed for %s: %s", url, error_text(e))
             return None
         return _parse_watch_page(resp.text)
 

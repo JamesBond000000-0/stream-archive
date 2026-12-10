@@ -10,6 +10,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from stream_archive.config import AppConfig, bare_name, is_kick_channel
+from stream_archive.http_client import error_text
 
 logger = logging.getLogger(__name__)
 
@@ -331,8 +332,8 @@ class EventSubClient:
             self._status_error = None
             logger.info("[eventsub] conduit created: %s", self._conduit_id)
         except Exception as e:
-            logger.error("[eventsub] conduit setup failed: %s", e)
-            self._status_error = str(e)[:80] or type(e).__name__
+            logger.error("[eventsub] conduit setup failed: %s", error_text(e))
+            self._status_error = error_text(e)[:80]
             self._ready.set()
             return False
         else:
