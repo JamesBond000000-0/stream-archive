@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 import time
 from typing import Any
@@ -50,29 +51,64 @@ _CLEANUP_RETRY_SECONDS = 3600.0
 #: stop_grace_period (90 s), so the tree gets to finish its own cleanup.
 _SHUTDOWN_DEADLINE_S = 60.0
 
+#: Hard cap on the whole teardown, in seconds. The first signal starts
+#: the graceful teardown and the recorder close has its own 60 s
+#: deadline, but the steps around it (bot stop, push disconnect, API
+#: closes) had no bound: on a dead network one of them could wait
+#: forever and Ctrl+C again only logged another line. Past this cap
+#: the process exits at once. It matches the shipped stop grace
+#: period (90 s), so a container sees the same bound either way.
+_FORCE_EXIT_S = 90.0
+
 _READY = False  # flips True once recorder and API clients exist; reset at the start of each run
+
+_signal_count = 0
+_main_task: asyncio.Task[Any] | None = None
+_force_exit_handle: asyncio.TimerHandle | None = None
+
+
+def _force_exit() -> None:
+    logger.error("[scheduler] Shutdown made no progress for %.0fs; exiting now", _FORCE_EXIT_S)
+    os._exit(1)
+
+
+def _on_signal(signum: int) -> None:
+    """First signal starts the graceful teardown. A second one cancels
+    the main task at once, which interrupts a stuck poll pass and
+    jumps to the teardown. The force-exit timer above bounds the
+    teardown steps that have no deadline of their own."""
+    global _signal_count, _force_exit_handle
+    _signal_count += 1
+    if _signal_count == 1:
+        logger.info("[scheduler] Received signal %s, initiating shutdown...", signum)
+        assert _shutdown_event is not None
+        _shutdown_event.set()
+        _force_exit_handle = asyncio.get_running_loop().call_later(_FORCE_EXIT_S, _force_exit)
+        return
+    logger.error("[scheduler] Received signal %s again, forcing shutdown...", signum)
+    if _main_task is not None and not _main_task.done():
+        _main_task.cancel()
 
 
 def _setup_signal_handlers() -> None:
-    global _shutdown_event
+    global _shutdown_event, _signal_count, _main_task, _force_exit_handle
     _shutdown_event = asyncio.Event()
-
-    def handle_signal(signum: int) -> None:
-        logger.info("[scheduler] Received signal %s, initiating shutdown...", signum)
-        _shutdown_event.set()
+    _signal_count = 0
+    _main_task = asyncio.current_task()
+    _force_exit_handle = None
 
     # A loop signal handler runs as a loop callback. A plain signal.signal
     # handler can set the event between the value check and the waiter of
     # Event.wait(), and the poll loop then misses the wakeup.
     loop = asyncio.get_running_loop()
     try:
-        loop.add_signal_handler(signal.SIGTERM, handle_signal, signal.SIGTERM)
-        loop.add_signal_handler(signal.SIGINT, handle_signal, signal.SIGINT)
+        loop.add_signal_handler(signal.SIGTERM, _on_signal, signal.SIGTERM)
+        loop.add_signal_handler(signal.SIGINT, _on_signal, signal.SIGINT)
     except NotImplementedError:
         # Windows event loops have no signal handlers. Use plain handlers
         # so Ctrl+C still shuts the app down cleanly.
         def _fallback(signum: int, _frame: object) -> None:
-            loop.call_soon_threadsafe(handle_signal, signum)
+            loop.call_soon_threadsafe(_on_signal, signum)
 
         signal.signal(signal.SIGINT, _fallback)
         signal.signal(signal.SIGTERM, _fallback)
@@ -690,6 +726,8 @@ async def _shutdown(
         await shared_http.aclose()
     except Exception:
         logger.error("[scheduler] shared http close failed", exc_info=True)
+    if _force_exit_handle is not None:
+        _force_exit_handle.cancel()
     logger.info("[scheduler] Shutdown complete")
 
 
