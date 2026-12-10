@@ -270,3 +270,38 @@ def test_signal_setup_falls_back_when_the_loop_has_no_signal_handlers(monkeypatc
             signal.signal(signal.SIGTERM, old_term)
 
     asyncio.run(scenario())
+
+
+def test_second_signal_cancels_the_main_task():
+    """The first signal starts shutdown; a second one forces it.
+
+    Regression: every Ctrl+C only logged the same line, so a poll
+    pass stuck in connect timeouts (or a teardown step with no
+    deadline) could not be interrupted from the terminal.
+    """
+
+    async def scenario():
+        old_int = signal.getsignal(signal.SIGINT)
+        old_term = signal.getsignal(signal.SIGTERM)
+        try:
+            scheduler_module._setup_signal_handlers()
+            dummy = asyncio.create_task(asyncio.sleep(60))
+            scheduler_module._main_task = dummy
+            try:
+                scheduler_module._on_signal(signal.SIGINT)
+                assert scheduler_module._shutdown_event is not None
+                assert scheduler_module._shutdown_event.is_set()
+                assert not dummy.done()
+
+                scheduler_module._on_signal(signal.SIGINT)
+                await asyncio.sleep(0.05)
+                assert dummy.done() and dummy.cancelled()
+            finally:
+                dummy.cancel()
+                assert scheduler_module._force_exit_handle is not None
+                scheduler_module._force_exit_handle.cancel()
+        finally:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
+
+    asyncio.run(scenario())
